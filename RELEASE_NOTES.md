@@ -1,3 +1,25 @@
+## v1.55.1-sami.40
+
+This fork release retains the complete
+[v1.55.1-sami.11 release](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11)
+and adds one method and one field to `provider/websocket`. There are no wire
+format changes, and a server that sets neither behaves exactly as before.
+
+### Run an idle-room sweep at a chosen instant
+
+`Server.SweepIdleRooms(now)` runs one pass of the idle-room sweeper. It applies
+the same timeout and room limit as the background pass, with the same flush
+before eviction and `OnUnloadDocument` callback after eviction.
+
+The background sweeper runs on a ticker and reads the wall clock, so a test
+cannot choose when it runs or what time it uses. A test can keep production's
+`RoomIdleTimeout` and call `Server.SweepIdleRooms(now)` with an instant past
+the room's idle deadline, without waiting for the timeout or the next tick.
+
+With `Server.ManualIdleSweep` set, the server starts no background sweeper, so
+every sweep a test sees is one it ran with `SweepIdleRooms`, including the
+evictions the `MaxResidentRooms` bound asks for. Set it before the first room.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

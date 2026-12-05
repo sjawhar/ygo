@@ -1255,6 +1255,21 @@ type Server struct {
 	// not be mutated while the server is handling connections.
 	MaxResidentRooms int
 
+	// ManualIdleSweep, when true, keeps the server from starting the
+	// background idle sweeper, so no ticker sweep runs and only
+	// SweepIdleRooms sweeps: an idle room stays resident until a
+	// SweepIdleRooms call evicts it, by RoomIdleTimeout at the instant given
+	// or by the MaxResidentRooms bound. A test that keeps production's
+	// RoomIdleTimeout sets it so that every sweep it sees is one it ran.
+	// False (the default) starts the sweeper as before.
+	//
+	// Only meaningful together with RoomIdleTimeout > 0. Set it before the
+	// first room is made, as RoomIdleTimeout is set: a sweeper that has
+	// started does not stop when the field changes. Like the other config
+	// fields, it is read without synchronisation and must not be mutated
+	// while the server is handling connections.
+	ManualIdleSweep bool
+
 	// PersistCoalesceWindow controls debounced coalescing of persistence
 	// writes. Buffered updates are merged into a single StoreUpdate rather than
 	// written one-per-update. The window is a debounce: each new update resets

@@ -47,6 +47,132 @@ func newUnloadSignal(s *Server) (waitUnloaded func(t *testing.T, name string, d 
 	}
 }
 
+// SweepIdleRooms runs one pass at the instant it is given. With an hour's
+// timeout, an empty room is kept by a pass at the zero instant, before its idle
+// time ends, and evicted by a pass at 9999-01-01, after it ends; a room a peer
+// holds is kept by both. No instant comes from a clock. ManualIdleSweep keeps
+// the background sweeper off, so no ticker sweep runs.
+func TestUnit_SweepIdleRooms_SweepsAtTheInstantItIsGiven(t *testing.T) {
+	s := NewServerWithPersistence(&idleRecordAdapter{})
+	s.RoomIdleTimeout = time.Hour
+	s.MaxResidentRooms = 0
+	// The test alone chooses when a sweep runs. With the background sweeper
+	// started, a tick would sweep at the wall clock's time whenever the test ran
+	// long enough, and no interval rules that out, because a test run can have
+	// no deadline. ManualIdleSweep keeps the sweeper from starting, so no
+	// ticker exists during the test and Shutdown joins none.
+	s.ManualIdleSweep = true
+
+	var mu sync.Mutex
+	var unloaded []string
+	s.OnUnloadDocument = func(_ context.Context, name string) {
+		mu.Lock()
+		unloaded = append(unloaded, name)
+		mu.Unlock()
+	}
+	lastPeer := newLastPeerSignal(s)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	idle := dialWS(t, ts, "idle")
+	drainWS(t, idle, crdt.New(crdt.WithClientID(1)))
+	_ = idle.Close()
+	<-lastPeer // room stamped idle
+	_, present, idleSince := roomState(s, "idle")
+	require.True(t, present, "idle room must stay resident after its last peer leaves")
+	require.False(t, idleSince.IsZero(), "idle room must carry an idle stamp")
+
+	held := dialWS(t, ts, "held")
+	drainWS(t, held, crdt.New(crdt.WithClientID(2)))
+	require.False(t, s.sweeperStarted.Load(), "the background sweeper must not start during this test")
+
+	before := time.Time{}
+	after := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	s.SweepIdleRooms(before)
+	_, present, _ = roomState(s, "idle")
+	assert.True(t, present, "idle room must stay resident before the timeout")
+	_, present, _ = roomState(s, "held")
+	assert.True(t, present, "room with a live peer must stay resident")
+	mu.Lock()
+	assert.Empty(t, unloaded)
+	mu.Unlock()
+
+	s.SweepIdleRooms(after)
+	_, present, _ = roomState(s, "idle")
+	assert.False(t, present, "idle room must be gone from s.rooms after the timeout")
+	mu.Lock()
+	assert.Equal(t, []string{"idle"}, unloaded)
+	mu.Unlock()
+	_, present, idleSince = roomState(s, "held")
+	assert.True(t, present, "room with a live peer must stay resident")
+	assert.True(t, idleSince.IsZero(), "room with a live peer must not carry an idle stamp")
+
+	_ = held.Close()
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
+// With ManualIdleSweep set, two idle rooms over a cap of one both stay
+// resident until SweepIdleRooms runs. That sweep, at the zero instant, evicts
+// the least-recently-idle room by the cap alone and keeps the other.
+func TestUnit_ManualIdleSweep_OnlyTheSweepEvictsOverTheCap(t *testing.T) {
+	s := NewServerWithPersistence(&idleRecordAdapter{})
+	s.ManualIdleSweep = true
+	s.RoomIdleTimeout = time.Hour
+	s.MaxResidentRooms = 1
+
+	var mu sync.Mutex
+	var unloaded []string
+	s.OnUnloadDocument = func(_ context.Context, name string) {
+		mu.Lock()
+		unloaded = append(unloaded, name)
+		mu.Unlock()
+	}
+	unloadedNames := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), unloaded...)
+	}
+	lastPeer := newLastPeerSignal(s)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	makeIdle := func(room string) {
+		conn := dialWS(t, ts, room)
+		drainWS(t, conn, crdt.New(crdt.WithClientID(1)))
+		_ = conn.Close()
+		<-lastPeer // room stamped idle
+	}
+	makeIdle("first")
+	makeIdle("second")
+
+	// The sweep orders rooms by their idle stamps, so the order the test made
+	// them in must be the order the stamps record.
+	_, firstPresent, firstIdle := roomState(s, "first")
+	_, secondPresent, secondIdle := roomState(s, "second")
+	require.True(t, firstPresent, "first room must stay resident after its last peer leaves")
+	require.True(t, secondPresent, "second room must stay resident after its last peer leaves")
+	require.False(t, firstIdle.IsZero(), "first room must carry an idle stamp")
+	require.False(t, secondIdle.IsZero(), "second room must carry an idle stamp")
+	require.True(t, firstIdle.Before(secondIdle), "first room must go idle before second room")
+
+	// Two idle rooms over a cap of one, and nothing evicted: no sweeper started.
+	require.Empty(t, unloadedNames(), "no room may be evicted before SweepIdleRooms runs")
+	require.False(t, s.sweeperStarted.Load(), "the background sweeper must not start while ManualIdleSweep is set")
+
+	// At the zero instant no room is past its idle time, so only the cap
+	// evicts. The eviction runs inside the call, so its result is checked as
+	// soon as the call returns.
+	s.SweepIdleRooms(time.Time{})
+	_, firstPresent, _ = roomState(s, "first")
+	_, secondPresent, _ = roomState(s, "second")
+	assert.False(t, firstPresent, "the least-recently-idle room must be evicted over the cap")
+	assert.True(t, secondPresent, "the room within the cap must stay resident")
+	assert.Equal(t, []string{"first"}, unloadedNames())
+
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
 // The background sweeper must evict a room whose idle time exceeds
 // RoomIdleTimeout: OnUnloadDocument fires, the room is gone from s.rooms, and
 // the durable flush ran before eviction.
