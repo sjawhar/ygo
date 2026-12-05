@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.40] — 2026-11-29
+
+Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11),
+adding one `provider/websocket` method and one field. No wire format changes,
+and a server that neither calls the method nor sets the field behaves exactly
+as before.
+
+### Added
+
+- **`provider/websocket`: `Server.SweepIdleRooms(now)`** — runs one idle-room
+  sweep at the supplied instant, with the same timeout and room limit as the
+  background sweep.
+- **`provider/websocket`: `Server.ManualIdleSweep`** — while true, the server
+  starts no background idle sweeper and only `SweepIdleRooms` sweeps. False,
+  the default, keeps today's behaviour. Set it before the first room.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

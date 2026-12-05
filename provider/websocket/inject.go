@@ -494,8 +494,9 @@ func encodeBroadcastWire(update []byte) []byte {
 // CloseRoom is primarily intended for releasing rooms created by Apply
 // that never accumulated peer connections. In eager-evict mode
 // (RoomIdleTimeout == 0) such rooms linger until process exit without
-// it; with RoomIdleTimeout > 0 the idle sweeper reclaims them once they
-// have been idle that long.
+// it; with RoomIdleTimeout > 0 and ManualIdleSweep false the idle sweeper
+// reclaims them once they have been idle that long, and with ManualIdleSweep
+// true a SweepIdleRooms call does.
 func (s *Server) CloseRoom(name string, force bool) error {
 	return s.CloseRoomContext(context.Background(), name, force)
 }
