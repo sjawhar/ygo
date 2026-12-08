@@ -766,10 +766,11 @@ type room struct {
 	// tracks true occupancy, and by those immediate-mutation callers via
 	// clearIdle while they run. Guarded by mu. Rooms stamped idle here
 	// are reclaimed by the background sweeper (idle_sweep.go, started lazily via
-	// ensureIdleSweeper when RoomIdleTimeout > 0): it evicts any room idle longer
-	// than RoomIdleTimeout and, when MaxResidentRooms > 0, the least-recently-idle
-	// rooms in excess of that bound (LRU). This field only records the stamp; the
-	// sweeper acts on it.
+	// ensureIdleSweeper when RoomIdleTimeout > 0 and ManualIdleSweep is false):
+	// it evicts any room idle longer than RoomIdleTimeout and, when
+	// MaxResidentRooms > 0, the least-recently-idle rooms in excess of that
+	// bound (LRU). With ManualIdleSweep true, only SweepIdleRooms reclaims them.
+	// This field only records the stamp; the sweeper acts on it.
 	idleSince time.Time
 
 	// inflight counts callers that have obtained this room via getOrCreateRoom
@@ -1255,6 +1256,21 @@ type Server struct {
 	// not be mutated while the server is handling connections.
 	MaxResidentRooms int
 
+	// ManualIdleSweep, when true, keeps the server from starting the
+	// background idle sweeper, so no ticker sweep runs and only
+	// SweepIdleRooms sweeps: an idle room stays resident until a
+	// SweepIdleRooms call evicts it, by RoomIdleTimeout at the instant given
+	// or by the MaxResidentRooms bound. A test that keeps production's
+	// RoomIdleTimeout sets it so that every sweep it sees is one it ran.
+	// False (the default) starts the sweeper.
+	//
+	// Only meaningful together with RoomIdleTimeout > 0. Set it before the
+	// first room is made, as RoomIdleTimeout is set: a sweeper that has
+	// started does not stop when the field changes. Like the other config
+	// fields, it is read without synchronisation and must not be mutated
+	// while the server is handling connections.
+	ManualIdleSweep bool
+
 	// PersistCoalesceWindow controls debounced coalescing of persistence
 	// writes. Buffered updates are merged into a single StoreUpdate rather than
 	// written one-per-update. The window is a debounce: each new update resets
@@ -1422,10 +1438,11 @@ type Server struct {
 
 	// Idle-room sweeper (#183, G4). A single background goroutine per Server,
 	// started lazily by ensureIdleSweeper the first time a room is created while
-	// RoomIdleTimeout > 0, that periodically evicts rooms idle longer than
-	// RoomIdleTimeout and enforces the MaxResidentRooms LRU bound. sweeperDone is
-	// closed when the loop exits (on Shutdown), letting tests observe a clean
-	// stop. sweeperStarted records whether the loop was ever launched.
+	// RoomIdleTimeout > 0 and ManualIdleSweep is false, that periodically evicts
+	// rooms idle longer than RoomIdleTimeout and enforces the MaxResidentRooms
+	// LRU bound. sweeperDone is closed when the loop exits (on Shutdown), letting
+	// tests observe a clean stop. sweeperStarted records whether the loop was
+	// ever launched.
 	// idleSweepInterval overrides the poll cadence in tests; production derives
 	// it from RoomIdleTimeout.
 	sweeperOnce       sync.Once
@@ -1601,9 +1618,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// otherwise have returned, which a caller reasonably assumes means "no more
 	// hooks will fire". Waiting here also keeps the sweeper from concurrently
 	// mutating s.rooms while Shutdown enumerates it below. Only wait if the
-	// sweeper was ever started (RoomIdleTimeout > 0 at some point); bounded by
-	// ctx, like the persistDone wait further down, so a stuck sweep can't hang
-	// Shutdown forever.
+	// sweeper was ever started (RoomIdleTimeout > 0 and ManualIdleSweep false
+	// when a room was made); bounded by ctx, like the persistDone wait further
+	// down, so a stuck sweep can't hang Shutdown forever.
 	if s.sweeperStarted.Load() {
 		select {
 		case <-s.sweeperDone:
@@ -1862,10 +1879,11 @@ func (s *Server) getOrCreateRoom(ctx context.Context, name string) (*room, bool,
 	}
 
 	// #183 (G4): start the idle-room sweeper lazily on first room creation when
-	// RoomIdleTimeout > 0. getOrCreateRoom is the single funnel for every room
-	// creation (peer upgrade, Apply, BroadcastUpdate, relay Inject), so this
-	// covers all of them; the sync.Once makes it a cheap no-op afterwards and a
-	// no-op entirely in eager-evict mode (RoomIdleTimeout == 0).
+	// RoomIdleTimeout > 0 and ManualIdleSweep is false. getOrCreateRoom is the
+	// single funnel for every room creation (peer upgrade, Apply,
+	// BroadcastUpdate, relay Inject), so this covers all of them; the sync.Once
+	// makes it a cheap no-op afterwards and a no-op entirely in eager-evict mode
+	// (RoomIdleTimeout == 0) or while ManualIdleSweep is true.
 	s.ensureIdleSweeper()
 
 	// NOTE (#183): idleSince is deliberately NOT cleared here. Looking a room up
