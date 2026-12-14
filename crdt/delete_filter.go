@@ -248,13 +248,10 @@ func (v *ApplyView) DeletedChildren(t SharedType) []ID {
 		if !item.Deleted || item.ParentSub != nil {
 			continue
 		}
-		client := item.ID.Client
-		end := item.ID.Clock + item.Content.Len()
-		if txn != nil {
-			end = min(end, txn.beforeState.Clock(client))
-		}
-		for clock := item.ID.Clock; clock < end; clock++ {
-			if id := (ID{Client: client, Clock: clock}); txn == nil || !txn.deleteSet.IsDeleted(id) {
+		// The transaction's delete set holds every child it deleted, also
+		// one it integrated deleted or into a deleted type.
+		for clock, end := item.ID.Clock, item.ID.Clock+item.Content.Len(); clock < end; clock++ {
+			if id := (ID{Client: item.ID.Client, Clock: clock}); txn == nil || !txn.deleteSet.IsDeleted(id) {
 				out = append(out, id)
 			}
 		}
