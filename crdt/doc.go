@@ -964,9 +964,12 @@ type Doc struct {
 	splitWorkReport func(checks int)
 
 	// applyRepair is the repair of WithApplyRepair and deleteFilter the
-	// filter of WithDeleteFilter, each nil for none.
+	// filter of WithDeleteFilter, each nil for none. repairing is whether
+	// the repair is running, whose writes integrate no subdocument and no
+	// move (runApplyRepair).
 	applyRepair  func(txn *Transaction, view *ApplyView) error
 	deleteFilter func(origin any, view *ApplyView, deletes *IDSet) *IDSet
+	repairing    bool
 
 	store *StructStore
 	share map[string]sharedType // named root types

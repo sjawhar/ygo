@@ -2,6 +2,7 @@ package websocket_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"testing"
@@ -119,81 +120,73 @@ func twoPeers(t *testing.T, ts *httptest.Server, base []byte) (sender, watcher *
 	return sender, watcher, senderDoc, watcherDoc
 }
 
-// Under RelayRewrittenApplies a frame the room's repair wrote in is relayed
-// to every peer of the room, its sender included, as the room's commit, with
-// RelayIntegratedOnly or without it. Each peer that applies it holds the
-// repaired item, its nested list under the item ID its writer gave it.
+// Under RelayIntegratedOnly and RelayRewrittenApplies a frame the room's
+// repair wrote in is relayed to every peer of the room, its sender included,
+// as the room's commit. Each peer that applies it holds the repaired item,
+// its nested list under the item ID its writer gave it.
 func TestInteg_RelayRewrittenApplies_ARepairedFrameReachesEveryPeerAsTheCommit(t *testing.T) {
-	for _, integratedOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("integrated-only=%t", integratedOnly), func(t *testing.T) {
-			srv, ts := rewritingServer(t, integratedOnly, true, func(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) })
-			sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, repairBase())
-			_, ids := repairShape(t, watcherDoc)
-			nested := ids[1]
+	srv, ts := rewritingServer(t, true, true, func(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) })
+	sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, repairBase())
+	_, ids := repairShape(t, watcherDoc)
+	nested := ids[1]
 
-			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
-			sent, statuses := updatesUntilPong(t, sender, "room")
-			relayed, _ := updatesUntilPong(t, watcher, "room")
-			require.Equal(t, []uint64{1}, statuses)
-			require.Len(t, sent, 1, "the sender is sent the room's commit")
-			require.Equal(t, sent, relayed, "every peer is sent the same commit")
-			require.NoError(t, crdt.ApplyUpdateV1(senderDoc, sent[0], nil))
-			require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
-			for name, doc := range map[string]*crdt.Doc{"sender": senderDoc, "watcher": watcherDoc, "room": srv.GetDoc("room")} {
-				names, ids := repairShape(t, doc)
-				require.Equal(t, []string{"paragraph", "bulletList"}, names, name)
-				require.Equal(t, nested, ids[1], "%s: the nested list keeps its item ID", name)
-			}
-		})
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+	sent, statuses := updatesUntilPong(t, sender, "room")
+	relayed, _ := updatesUntilPong(t, watcher, "room")
+	require.Equal(t, []uint64{1}, statuses)
+	require.Len(t, sent, 1, "the sender is sent the room's commit")
+	require.Equal(t, sent, relayed, "every peer is sent the same commit")
+	require.NoError(t, crdt.ApplyUpdateV1(senderDoc, sent[0], nil))
+	require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
+	for name, doc := range map[string]*crdt.Doc{"sender": senderDoc, "watcher": watcherDoc, "room": srv.GetDoc("room")} {
+		names, ids := repairShape(t, doc)
+		require.Equal(t, []string{"paragraph", "bulletList"}, names, name)
+		require.Equal(t, nested, ids[1], "%s: the nested list keeps its item ID", name)
 	}
 }
 
-// Under RelayRewrittenApplies a frame whose delete set the room's filter
-// narrowed is relayed to every peer, its sender included, as the room's
-// commit, which holds none of the deletions the filter dropped; a frame the
-// filter left nothing of is relayed to no peer.
+// Under RelayIntegratedOnly and RelayRewrittenApplies a frame whose delete
+// set the room's filter narrowed is relayed to every peer, its sender
+// included, as the room's commit, which holds none of the deletions the
+// filter dropped; a frame the filter left nothing of is relayed to no peer.
 func TestInteg_RelayRewrittenApplies_AFilteredFrameForwardsNoDroppedDeletion(t *testing.T) {
-	for _, integratedOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("integrated-only=%t", integratedOnly), func(t *testing.T) {
-			srv, ts := rewritingServer(t, integratedOnly, true, func(d *crdt.Doc) { d.SetDeleteFilter(dropWriterOne) })
-			one, four := crdt.New(crdt.WithClientID(1)), crdt.New(crdt.WithClientID(4))
-			one.Transact(func(tx *crdt.Transaction) { tx.GetText("t").Insert(tx, 0, "abc", nil) })
-			four.Transact(func(tx *crdt.Transaction) { tx.GetText("u").Insert(tx, 0, "xyz", nil) })
-			base, err := crdt.MergeUpdatesV1(crdt.EncodeStateAsUpdateV1(one, nil), crdt.EncodeStateAsUpdateV1(four, nil))
-			require.NoError(t, err)
-			sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, base)
-			room := srv.GetDoc("room")
-			texts := func(d *crdt.Doc) [2]string {
-				return [2]string{d.GetText("t").ToString(), d.GetText("u").ToString()}
-			}
-			edit := func(fn func(tx *crdt.Transaction)) []byte {
-				sv := senderDoc.StateVector()
-				senderDoc.Transact(fn)
-				return crdt.EncodeStateAsUpdateV1(senderDoc, sv)
-			}
-
-			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(edit(func(tx *crdt.Transaction) {
-				tx.GetText("t").Delete(tx, 1, 1)
-				tx.GetText("u").Delete(tx, 1, 1)
-			})))
-			sent, _ := updatesUntilPong(t, sender, "room")
-			relayed, _ := updatesUntilPong(t, watcher, "room")
-			require.Len(t, sent, 1, "the sender is sent the room's commit")
-			require.Equal(t, sent, relayed, "every peer is sent the same commit")
-			require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
-			require.Equal(t, [2]string{"abc", "xz"}, texts(room))
-			require.Equal(t, [2]string{"abc", "xz"}, texts(watcherDoc), "the watcher holds no dropped deletion")
-
-			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(edit(func(tx *crdt.Transaction) {
-				tx.GetText("t").Delete(tx, 0, 1)
-			})))
-			sent, _ = updatesUntilPong(t, sender, "room")
-			relayed, _ = updatesUntilPong(t, watcher, "room")
-			require.Empty(t, sent, "a frame the filter left nothing of is relayed to nobody")
-			require.Empty(t, relayed, "a frame the filter left nothing of is relayed to nobody")
-			require.Equal(t, [2]string{"abc", "xz"}, texts(room))
-		})
+	srv, ts := rewritingServer(t, true, true, func(d *crdt.Doc) { d.SetDeleteFilter(dropWriterOne) })
+	one, four := crdt.New(crdt.WithClientID(1)), crdt.New(crdt.WithClientID(4))
+	one.Transact(func(tx *crdt.Transaction) { tx.GetText("t").Insert(tx, 0, "abc", nil) })
+	four.Transact(func(tx *crdt.Transaction) { tx.GetText("u").Insert(tx, 0, "xyz", nil) })
+	base, err := crdt.MergeUpdatesV1(crdt.EncodeStateAsUpdateV1(one, nil), crdt.EncodeStateAsUpdateV1(four, nil))
+	require.NoError(t, err)
+	sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, base)
+	room := srv.GetDoc("room")
+	texts := func(d *crdt.Doc) [2]string {
+		return [2]string{d.GetText("t").ToString(), d.GetText("u").ToString()}
 	}
+	edit := func(fn func(tx *crdt.Transaction)) []byte {
+		sv := senderDoc.StateVector()
+		senderDoc.Transact(fn)
+		return crdt.EncodeStateAsUpdateV1(senderDoc, sv)
+	}
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(edit(func(tx *crdt.Transaction) {
+		tx.GetText("t").Delete(tx, 1, 1)
+		tx.GetText("u").Delete(tx, 1, 1)
+	})))
+	sent, _ := updatesUntilPong(t, sender, "room")
+	relayed, _ := updatesUntilPong(t, watcher, "room")
+	require.Len(t, sent, 1, "the sender is sent the room's commit")
+	require.Equal(t, sent, relayed, "every peer is sent the same commit")
+	require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
+	require.Equal(t, [2]string{"abc", "xz"}, texts(room))
+	require.Equal(t, [2]string{"abc", "xz"}, texts(watcherDoc), "the watcher holds no dropped deletion")
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(edit(func(tx *crdt.Transaction) {
+		tx.GetText("t").Delete(tx, 0, 1)
+	})))
+	sent, _ = updatesUntilPong(t, sender, "room")
+	relayed, _ = updatesUntilPong(t, watcher, "room")
+	require.Empty(t, sent, "a frame the filter left nothing of is relayed to nobody")
+	require.Empty(t, relayed, "a frame the filter left nothing of is relayed to nobody")
+	require.Equal(t, [2]string{"abc", "xz"}, texts(room))
 }
 
 // Under RelayRewrittenApplies a frame the repair wrote nothing in and the
@@ -231,13 +224,15 @@ func TestInteg_RelayRewrittenApplies_AnUntouchedFrameRelaysAsWithoutTheOption(t 
 	}
 }
 
-// Without RelayRewrittenApplies a frame the room's repair wrote in is relayed
-// as before, to the other peers only: the sync message the sender sent, or
-// under RelayIntegratedOnly the room's commit.
-func TestInteg_RelayRewrittenApplies_OffRelaysARepairedFrameAsBefore(t *testing.T) {
-	for _, integratedOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("integrated-only=%t", integratedOnly), func(t *testing.T) {
-			srv, ts := rewritingServer(t, integratedOnly, false, func(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) })
+// Without RelayRewrittenApplies, and with it but without RelayIntegratedOnly,
+// a frame the room's repair wrote in is relayed as before, to the other
+// peers only: the sync message the sender sent, which carries what a frame
+// parks for the other peers to park, or under RelayIntegratedOnly the
+// room's commit.
+func TestInteg_RelayRewrittenApplies_OffOrWithoutRelayIntegratedOnlyRelaysAsBefore(t *testing.T) {
+	for _, tc := range []struct{ integratedOnly, rewritten bool }{{false, false}, {false, true}, {true, false}} {
+		t.Run(fmt.Sprintf("integrated-only=%t/rewritten=%t", tc.integratedOnly, tc.rewritten), func(t *testing.T) {
+			srv, ts := rewritingServer(t, tc.integratedOnly, tc.rewritten, func(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) })
 			sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, repairBase())
 
 			deletion := deleteLeadingParagraph(senderDoc)
@@ -250,13 +245,44 @@ func TestInteg_RelayRewrittenApplies_OffRelaysARepairedFrameAsBefore(t *testing.
 			require.Equal(t, []string{"paragraph", "bulletList"}, roomNames)
 			require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
 			names, _ := repairShape(t, watcherDoc)
-			if integratedOnly {
+			if tc.integratedOnly {
 				require.Equal(t, []string{"paragraph", "bulletList"}, names, "the watcher is sent the commit")
 			} else {
 				require.Equal(t, deletion, relayed[0], "the watcher is sent the frame as sent")
 				require.Equal(t, []string{"bulletList"}, names)
 			}
 		})
+	}
+}
+
+// Under RelayIntegratedOnly and RelayRewrittenApplies a frame whose repair
+// fails on a room that does not judge it stood without the repair's
+// writes, and is relayed as an apply that failed partway: what it
+// integrated, to the other peers only, and answered 0.
+func TestInteg_RelayRewrittenApplies_AFrameWhoseRepairFailsRelaysWhatStood(t *testing.T) {
+	srv, ts := rewritingServer(t, true, true, func(d *crdt.Doc) {
+		d.SetApplyRepair(func(txn *crdt.Transaction, v *crdt.ApplyView) error {
+			for _, changed := range v.ChangedTypes() {
+				if item, ok := changed.(*crdt.YXmlElement); ok && item.NodeName == "listItem" && len(v.XMLChildren(item)) == 1 {
+					item.InsertElement(txn, 0, crdt.NewYXmlElement("paragraph"))
+					return errors.New("the test's repair fails after its write")
+				}
+			}
+			return nil
+		})
+	})
+	sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, repairBase())
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+	sent, statuses := updatesUntilPong(t, sender, "room")
+	relayed, _ := updatesUntilPong(t, watcher, "room")
+	require.Equal(t, []uint64{0}, statuses, "an apply whose repair failed is answered as one that failed")
+	require.Empty(t, sent, "the sender is sent nothing")
+	require.Len(t, relayed, 1)
+	require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, relayed[0], nil))
+	for name, doc := range map[string]*crdt.Doc{"watcher": watcherDoc, "room": srv.GetDoc("room")} {
+		names, _ := repairShape(t, doc)
+		require.Equal(t, []string{"bulletList"}, names, "%s holds the deletion without the repair's paragraph", name)
 	}
 }
 

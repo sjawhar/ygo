@@ -1,24 +1,31 @@
 package crdt
 
-// WithDeleteFilter sets a filter of each remote update's delete set. Once a
-// remote apply has integrated its update's structs, and before it applies the
-// update's delete set, the document calls fn under the write lock with the
-// apply's origin, a view of the document as the structs left it, and the
+// WithDeleteFilter sets a filter of each remote V1 update's delete set. Once
+// a remote apply has integrated its update's structs, and before it applies
+// the update's delete set, the document calls fn under the write lock with
+// the apply's origin, a view of the document as the structs left it, and the
 // update's delete set as decoded, each client's ranges sorted and merged. fn
 // returns the IDs to drop; nil, an empty set and IDs outside deletes drop
-// nothing. The apply applies the rest of each range: a dropped clock is
-// neither applied nor parked, so no commit's update, update log or relay
-// carries its deletion, and ApplyUpdateV1Outcome reports the drop
+// nothing. The apply applies the rest of each range and parks none of a
+// dropped clock, and ApplyUpdateV1Outcome reports the drop
 // (ApplyOutcome.Rewritten).
 //
-// fn is not called for an update that deletes nothing, and it runs for every
-// remote apply, bounded or not, so it selects by origin which applies to
-// narrow. It owns deletes. It must not write to the document or call a method
-// that takes the document's lock. A panic in fn fails the apply, which a
-// journal takes back whole and an unbounded apply leaves with the structs it
-// integrated, and reaches the caller once the transaction has committed, as a
-// panic in the apply check does. Setting a filter does not make a document
-// bounded.
+// A dropped clock stays alive only if no deletion the apply keeps reaches
+// it: deleting a type deletes everything under it, so a filter that keeps an
+// item whole drops the deletions of the item's ancestors as well as those
+// of its subtree (ApplyView.ItemID, ApplyView.SubtreeIDs). The update's
+// sender still holds the deletions dropped, and a provider that relays the
+// update as its sender sent it relays them too: in provider/websocket only
+// Server.RelayRewrittenApplies relays the commit instead.
+//
+// fn is not called for an update that deletes nothing, nor for
+// ApplyUpdateV2, and it runs for every remote V1 apply, bounded or not, so
+// it selects by origin which applies to narrow. It owns deletes. It must not
+// write to the document or call a method that takes the document's lock. A
+// panic in fn fails the apply, which a journal takes back whole and an
+// unbounded apply leaves with the structs it integrated, and reaches the
+// caller once the transaction has committed, as a panic in the apply check
+// does. Setting a filter does not make a document bounded.
 func WithDeleteFilter(fn func(origin any, view *ApplyView, deletes *IDSet) *IDSet) DocOption {
 	return func(d *Doc) { d.deleteFilter = fn }
 }

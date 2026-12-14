@@ -3,6 +3,7 @@ package crdt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -172,7 +173,12 @@ func TestUnit_ApplyRepair_TheRepairCommitsWithTheApply(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			room := New(WithGC(false), WithApplyRepair(leadingParagraph(&calls)))
+			var deleted map[ClientID][]IDRange
+			repair := leadingParagraph(&calls)
+			room := New(WithGC(false), WithApplyRepair(func(txn *Transaction, v *ApplyView) error {
+				deleted = idSetOf(v.DeleteSet())
+				return repair(txn, v)
+			}))
 			frag := room.GetXmlFragment(repairRoot)
 			if tc.judged {
 				room.SetApplyCheck(passEverything)
@@ -197,12 +203,20 @@ func TestUnit_ApplyRepair_TheRepairCommitsWithTheApply(t *testing.T) {
 			log := room.OpenUpdateLog()
 			defer log.Close()
 
+			client := room.ClientID()
 			integrated, rewritten, err := tc.apply(room, deletion, tc.origin)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if calls != 1 {
 				t.Fatalf("the repair ran %d times, want once", calls)
+			}
+			// The paragraph (1:2), its text (1:3) and the text's "p" (1:4).
+			if want := map[ClientID][]IDRange{1: {{Clock: 2, Len: 3}}}; !reflect.DeepEqual(deleted, want) {
+				t.Fatalf("the repair read %v deleted, want %v", deleted, want)
+			}
+			if room.ClientID() == client {
+				t.Fatal("the room kept its client ID after a commit its repair wrote in")
 			}
 			requireRepaired(t, "the room", room, nested)
 			_, rows := log.Drain()
@@ -256,6 +270,9 @@ func TestUnit_ApplyRepair_AGuardedLandingCommitsItsRepair(t *testing.T) {
 	defer log.Close()
 
 	judgedApply(t, room, p, "load")
+	if calls != 2 {
+		t.Fatalf("the repair ran %d times, want once for the supply and once for the landing", calls)
+	}
 	requireRepaired(t, "the room", room, nested)
 	_, rows := log.Drain()
 	if len(rows) != 2 {
@@ -348,7 +365,7 @@ func TestUnit_ApplyRepair_AnErrorRefusesAJudgedApplyWithItsWritesAndItsDrain(t *
 	room.SetJudgedOrigins(func(o any) bool { return o == "page" })
 	room.SetApplyRepair(failingRepair)
 	fired := firedOn(room)
-	before := EncodeStateAsUpdateV1(room, nil)
+	before, client := EncodeStateAsUpdateV1(room, nil), room.ClientID()
 	log := room.OpenUpdateLog()
 	defer log.Close()
 
@@ -360,8 +377,8 @@ func TestUnit_ApplyRepair_AnErrorRefusesAJudgedApplyWithItsWritesAndItsDrain(t *
 	if out.Drained || out.Rewritten || out.Integrated != nil {
 		t.Fatalf("the refused apply reports %+v, want nothing drained, rewritten or integrated", out)
 	}
-	if !bytes.Equal(before, EncodeStateAsUpdateV1(room, nil)) {
-		t.Fatal("the refused apply changed the document")
+	if !bytes.Equal(before, EncodeStateAsUpdateV1(room, nil)) || room.ClientID() != client {
+		t.Fatal("the refused apply changed the document or its client ID")
 	}
 	if _, rows := log.Drain(); *fired != 0 || len(rows) != 0 {
 		t.Fatalf("the refused apply fired %d observers and logged %d rows", *fired, len(rows))
@@ -376,6 +393,173 @@ func TestUnit_ApplyRepair_AnErrorRefusesAJudgedApplyWithItsWritesAndItsDrain(t *
 		t.Fatalf("the frame's drain landed %q, want %q", got, "ab")
 	}
 	requireRepaired(t, "the room", room, nested)
+}
+
+// A repair's error after a drain that set the map key the repair sets too
+// leaves the key on the item it held as the apply began, not on the one the
+// taken-back drain landed, and the drain that lands it later gives the key
+// the value a replica of the same updates reads.
+func TestUnit_ApplyRepair_AnErrorAfterADrainRestoresAKeyBothSet(t *testing.T) {
+	o := New(WithClientID(4), WithGC(false))
+	om := o.GetMap("m")
+	o.Transact(func(tx *Transaction) { om.Set(tx, "k", "orig") })
+	orig := EncodeStateAsUpdateV1(o, nil)
+	z := seeded(t, 3, orig)
+	zt, zm := z.GetText("t"), z.GetMap("m")
+	sv := z.StateVector()
+	z.Transact(func(tx *Transaction) { zt.Insert(tx, 0, "a", nil) })
+	z1 := EncodeStateAsUpdateV1(z, sv)
+	sv = z.StateVector()
+	z.Transact(func(tx *Transaction) { zm.Set(tx, "k", "drained") })
+	z2 := EncodeStateAsUpdateV1(z, sv)
+
+	room := New(WithGC(false))
+	rm := room.GetMap("m")
+	judgedApply(t, room, orig, "load")
+	judgedApply(t, room, z2, "load")
+	room.SetApplyCheck(passEverything)
+	room.SetJudgedOrigins(func(o any) bool { return o == "page" })
+	room.SetApplyRepair(func(txn *Transaction, _ *ApplyView) error {
+		rm.Set(txn, "k", "repaired")
+		return errRepairFailed
+	})
+	before, held := EncodeStateAsUpdateV1(room, nil), rm.itemMap["k"]
+	if err := ApplyUpdateV1(room, z1, "page"); !errors.Is(err, ErrApplyRepair) {
+		t.Fatalf("the apply returned %v, want the repair's error", err)
+	}
+	if rm.itemMap["k"] != held || !bytes.Equal(before, EncodeStateAsUpdateV1(room, nil)) {
+		t.Fatalf("after the refusal the key is on %v, want %v, and the document as it was", rm.itemMap["k"].ID, held.ID)
+	}
+
+	room.SetApplyRepair(nil)
+	judgedApply(t, room, z1, "page")
+	want, _ := applyAll(t, orig, z1, z2).GetMap("m").Get("k")
+	if v, _ := rm.Get("k"); v != want || rm.itemMap["k"].ID != (ID{Client: 3, Clock: 1}) {
+		t.Fatalf("after the retry the key reads %v on %v, want %v on 3:1", v, rm.itemMap["k"].ID, want)
+	}
+}
+
+// A repair's error on the drain a guarded landing runs after it takes back
+// that drain alone, as a drain the apply check refuses: the landing and what
+// it won stand, among them a move whose target it supplied, and the move the
+// drain landed is parked again. The repair runs once for the supply, once
+// for the landing and once for the landing's drain.
+func TestUnit_ApplyRepair_AnErrorInALandingsDrainTakesBackOnlyThatDrain(t *testing.T) {
+	base := New(WithClientID(30), WithGC(false))
+	ba := base.GetArray("a")
+	base.Transact(func(tx *Transaction) { ba.Push(tx, []any{"p"}) })
+	ps := EncodeStateAsUpdateV1(base, nil)
+	w := seeded(t, 10, ps)
+	wa, wm := w.GetArray("a"), w.GetMap("m")
+	w.Transact(func(tx *Transaction) { wm.Set(tx, "z", 1) })
+	z := EncodeStateAsUpdateV1(w, StateVector{30: 1})
+	w.Transact(func(tx *Transaction) { wa.Push(tx, []any{"a"}) })
+	w.Transact(func(tx *Transaction) { wa.Push(tx, []any{"b"}) })
+	ab := EncodeStateAsUpdateV1(w, StateVector{30: 1, 10: 1})
+	whole := EncodeStateAsUpdateV1(w, StateVector{30: 1})
+	mover := func(client ClientID, from, to int) []byte {
+		m := seeded(t, client, ps, whole)
+		sv := m.StateVector()
+		ma := m.GetArray("a")
+		m.Transact(func(tx *Transaction) { ma.Move(tx, from, to) })
+		return EncodeStateAsUpdateV1(m, sv)
+	}
+	m1 := mover(20, 1, 0) // a to the front: [a p b]
+	m2 := mover(15, 1, 3) // a to the end, and 15 beats 20: [p b a]
+
+	d := trustedDrainDoc(true)
+	da := d.GetArray("a")
+	judgedApply(t, d, ps, "trusted")
+	judgedApply(t, d, m1, "trusted") // integrated, its target pending
+	judgedApply(t, d, m2, "trusted") // parked behind b
+	judgedApply(t, d, ab, "page")    // guarded behind z
+	var drains []bool
+	d.SetApplyRepair(func(txn *Transaction, _ *ApplyView) error {
+		drains = append(drains, txn.apply.guardedDrain)
+		if txn.apply.guardedDrain {
+			return errRepairFailed
+		}
+		return nil
+	})
+	judgedApply(t, d, z, "supply")
+	if !reflect.DeepEqual(drains, []bool{false, false, true}) {
+		t.Fatalf("the repair ran as %v, want the supply, the landing and the landing's drain", drains)
+	}
+	target := d.store.Find(ID{Client: 10, Clock: 1})
+	won := d.store.Find(ID{Client: 20, Clock: 0})
+	if target == nil || won == nil || target.MovedBy != won {
+		t.Fatalf("a is moved by %v, want M1, which the landing made win", target.MovedBy)
+	}
+	if got := da.ToSlice(); !reflect.DeepEqual(got, []any{"a", "p", "b"}) || da.Len() != 3 {
+		t.Fatalf("the array reads %v of length %d, want [a p b] as the landing left it", got, da.Len())
+	}
+	if s := d.PendingStats(); s.Items != 1 || s.Guarded != 0 {
+		t.Fatalf("pending %+v, want M2 parked again", s)
+	}
+	requireDrainLinksSound(t, d)
+
+	d.SetApplyRepair(nil)
+	sv := w.StateVector()
+	w.Transact(func(tx *Transaction) { wa.Push(tx, []any{"c"}) })
+	follow := EncodeStateAsUpdateV1(w, sv)
+	judgedApply(t, d, follow, "supply")
+	want := applyAll(t, ps, whole, m1, m2, follow).GetArray("a").ToSlice()
+	if got := da.ToSlice(); !reflect.DeepEqual(got, want) || d.PendingStats().Items != 0 {
+		t.Fatalf("after the retry the array reads %v (pending %+v), want %v", got, d.PendingStats(), want)
+	}
+	requireDrainLinksSound(t, d)
+}
+
+// A repair may not write a subdocument or a move, which no rollback short of
+// the whole transaction takes back: the write fails the apply with
+// ErrApplyRepair, nothing attaches or moves, and the repair's other writes
+// are taken back, on an unbounded apply and on a judged one.
+func TestUnit_ApplyRepair_ASubdocumentOrAMoveFailsTheApply(t *testing.T) {
+	base := listItemBase(t)
+	deletion := paragraphDeletion(t, base)
+	x := New(WithClientID(7), WithGC(false))
+	xa := x.GetArray("a")
+	x.Transact(func(tx *Transaction) { xa.Push(tx, []any{"x", "y"}) })
+	array := EncodeStateAsUpdateV1(x, nil)
+	for _, judged := range []bool{false, true} {
+		for name, write := range map[string]func(tx *Transaction, m *YMap, a *YArray){
+			"subdocument": func(tx *Transaction, m *YMap, _ *YArray) { m.Set(tx, "doc", New(WithGUID("written"))) },
+			"move":        func(tx *Transaction, _ *YMap, a *YArray) { a.Move(tx, 0, 2) },
+		} {
+			t.Run(fmt.Sprintf("%s/judged=%t", name, judged), func(t *testing.T) {
+				room := New(WithGC(false))
+				rm, ra := room.GetMap("m"), room.GetArray("a")
+				judgedApply(t, room, base, "load")
+				judgedApply(t, room, array, "load")
+				if judged {
+					room.SetApplyCheck(passEverything)
+				}
+				room.SetApplyRepair(func(txn *Transaction, v *ApplyView) error {
+					if err := leadingParagraph(new(int))(txn, v); err != nil {
+						return err
+					}
+					write(txn, rm, ra)
+					return nil
+				})
+				err := ApplyUpdateV1(room, deletion, "page")
+				var refused *RefusedUpdateError
+				if !errors.Is(err, ErrApplyRepair) || errors.As(err, &refused) != judged {
+					t.Fatalf("the apply returned %v, want ErrApplyRepair, refused whole when judged", err)
+				}
+				want := []string{"bulletList"}
+				if judged {
+					want = repairedShape
+				}
+				if names, ids := listItemShape(t, room); !reflect.DeepEqual(names, want) || ids[0].Client != 1 {
+					t.Fatalf("the room holds %v %v, want %v without the repair's paragraph", names, ids, want)
+				}
+				if _, held := rm.Get("doc"); held || len(room.GetSubdocs()) != 0 || !reflect.DeepEqual(ra.ToSlice(), []any{"x", "y"}) {
+					t.Fatalf("the repair's write stayed: subdocuments %d, array %v", len(room.GetSubdocs()), ra.ToSlice())
+				}
+				requireDrainLinksSound(t, room)
+			})
+		}
+	}
 }
 
 // A repair's error on a judged apply whose drain landed a subdocument an

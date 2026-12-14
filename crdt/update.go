@@ -815,8 +815,10 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 			retErr = drainAfterApply(txn, retErr)
 		}
 		// The repair writes last, while the journal can still take the
-		// whole apply back for its error (runApplyRepair).
-		if retErr == nil {
+		// whole apply back for its error (runApplyRepair). The drain a
+		// guarded landing runs after it repairs inside that drain
+		// (drainAfterApply).
+		if retErr == nil && !txn.apply.guardedDrain {
 			retErr = runApplyRepair(txn)
 		}
 		retErr = endRemoteApply(txn, retErr)
@@ -921,8 +923,9 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 // past its struct or byte budget was refused before the delete set, two
 // phases earlier (refuseOverBudget). A drain that succeeds gives up the
 // record of what it changed in the parked items it integrated (drainParked
-// clears parkedAs, since until the apply budget existed no rollback of the
-// whole apply could follow a successful drain), and the rollback a refusal
+// clears parkedAs unless an apply repair is set (runApplyRepair), since
+// until the apply budget existed no rollback of the whole apply could
+// follow a successful drain), and the rollback a refusal
 // makes restores the pending queue's pointers but cannot put that content
 // back: a parked "BC" the drain trimmed to "C" would stay trimmed, and this
 // node would keep a document every peer disagrees with.
@@ -934,7 +937,24 @@ func drainAfterApply(txn *Transaction, err error) (retErr error) {
 		}
 	}()
 	var drainErr error
-	drainParked(txn, func() { drainErr = drainPending(txn) })
+	drainParked(txn, func() {
+		drainErr = drainPending(txn)
+		// The drain a guarded landing runs after it is all of its apply,
+		// so the repair of what it landed is a phase of the drain, which a
+		// refusal takes back to what the landing left while the landing
+		// stands (drainAfterLanding), as a drain the check refuses.
+		if drainErr != nil || !txn.apply.guardedDrain {
+			return
+		}
+		if repairErr := runApplyRepair(txn); repairErr != nil {
+			if txn.applyJournal() == nil {
+				drainErr = repairErr
+				return
+			}
+			txn.boundedApply.drainRefused = repairErr
+			panic(repairErr)
+		}
+	})
 	// On a bounded document a struct the drain dropped (drainPending) is not
 	// the update's: refusing the update would roll the drop back too and put
 	// the struct back in the queue, so every later update that fills its gap

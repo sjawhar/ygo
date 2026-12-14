@@ -631,12 +631,16 @@ func drainParked(txn *Transaction, drain func()) {
 			return
 		}
 		if r == nil {
-			// A repair's error refuses the whole apply after its drain
-			// (runApplyRepair), and the rollback gives back each parked
-			// item the drain changed from this record.
 			if txn.doc.applyRepair == nil {
 				j.parkedAs = nil
+				return
 			}
+			// A repair's error refuses the whole apply after its drain
+			// (runApplyRepair): the rollback gives back each parked item
+			// the drain changed from this record, and each map key and
+			// formatting flag the drain or the repair changed from the
+			// first value the apply recorded, as speculation's does.
+			j.keepDrainChanges(&point)
 			return
 		}
 		j.rollBackTo(txn, &point)

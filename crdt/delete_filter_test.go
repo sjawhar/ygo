@@ -144,6 +144,41 @@ func TestUnit_DeleteFilter_ADroppedRangeIsNeitherAppliedNorParked(t *testing.T) 
 	}
 }
 
+// A panic in the filter fails the apply before its delete set applies, and
+// reaches the apply's caller once the transaction has committed: the
+// document holds none of the update's deletions, judged or not, and takes
+// the next apply.
+func TestUnit_DeleteFilter_APanicIsRaisedOnceTheApplyCommits(t *testing.T) {
+	base, deletion := filterFixture(t)
+	for name, judged := range map[string]bool{"judged": true, "unbounded": false} {
+		t.Run(name, func(t *testing.T) {
+			room := New(WithGC(false), WithDeleteFilter(func(any, *ApplyView, *IDSet) *IDSet {
+				panic("the test's filter panics")
+			}))
+			judgedApply(t, room, base, "load")
+			if judged {
+				room.SetApplyCheck(passEverything)
+			}
+			raised := func() (r any) {
+				defer func() { r = recover() }()
+				_ = ApplyUpdateV1(room, deletion, "page")
+				return nil
+			}()
+			if raised != "the test's filter panics" {
+				t.Fatalf("the apply raised %v", raised)
+			}
+			if got := texts(room); got != [2]string{"abc", "xyz"} || room.PendingStats().DeleteRanges != 0 {
+				t.Fatalf("the room reads %v with %d parked ranges, want no deletion", got, room.PendingStats().DeleteRanges)
+			}
+			room.SetDeleteFilter(nil)
+			judgedApply(t, room, deletion, "page")
+			if got := texts(room); got != [2]string{"ac", "xz"} {
+				t.Fatalf("the next apply left %v", got)
+			}
+		})
+	}
+}
+
 // A filter that drops nothing - none, an empty set, or ranges the update does
 // not delete - leaves the commit, the document and the outcome byte for byte
 // as a document without a filter has them.

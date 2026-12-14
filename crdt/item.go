@@ -388,6 +388,9 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// item) runs before the "delete if not the current attribute value"
 	// check in Item.integrate.
 	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
+		if txn.doc.repairing {
+			panic(repairWriteRefused{})
+		}
 		if j := txn.applyJournal(); j != nil && j.speculation != nil {
 			j.speculation.checkSubdocAttach(cd.Doc)
 		} else {
@@ -403,6 +406,9 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// needed so it covers exactly TargetLen elements) and claim it if we are the
 	// winning move under moveBeats.
 	if cm, ok := item.Content.(*ContentMove); ok && !item.Deleted && cm.Target != nil {
+		if txn.doc.repairing {
+			panic(repairWriteRefused{})
+		}
 		target := resolveMovedItem(txn, cm.Target, cm.TargetLen)
 		if target != nil {
 			if !target.isGCOrphan() && moveBeats(item, target.MovedBy) {
