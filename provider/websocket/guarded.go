@@ -48,9 +48,20 @@ func (s *Server) observeGuardedLandings(r *room) {
 			}
 		}
 		if s.relaysOnceStored() {
-			stored := r.stores.claim(origin)
-			if landing, ok := origin.(*crdt.GuardedLanding); ok && landing.Rewritten && stored != nil {
+			stored := r.stores.claim(origin, update)
+			landing, _ := origin.(*crdt.GuardedLanding)
+			switch {
+			case landing == nil || !landing.Rewritten:
+				if stored != nil {
+					r.stores.release(stored)
+				}
+			case stored != nil:
 				r.stores.relayOnceStored(stored, relay)
+				return
+			default:
+				// Without the record of its store the commit could go out
+				// before the store holds it, or after a store that failed.
+				s.log().Debug("relayed a rewritten guarded landing to no peer: its store is not recorded")
 				return
 			}
 		}

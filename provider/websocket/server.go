@@ -1245,11 +1245,19 @@ type Server struct {
 	// rewrote (crdt.ApplyOutcome.Rewritten), and a guarded landing the
 	// repair wrote in (crdt.GuardedLanding.Rewritten). Once the store is
 	// reported the commit goes to every peer of the room, the frame's sender
-	// included, which is sent it before its answer to the frame and before
-	// a close ClosePeer queued after the frame. A commit whose store failed,
-	// or which a PersistenceAdapterStored adapter says it did not store,
-	// goes to no peer, and the room's answers are 0 from then on, as
-	// AnswerOnceStored says. So no peer is sent a repair no store holds.
+	// included, which is sent it before its answer to the frame, even an
+	// answer of 0, and before a close ClosePeer queued after the frame. A
+	// commit whose store failed, or which a PersistenceAdapterStored adapter
+	// says it did not store, goes to no peer, and the room's answers are 0
+	// from then on, as AnswerOnceStored says.
+	//
+	// The room's state is held back the same way: while such a commit may
+	// wait for its store, a peer's SyncStep1 is answered, and a slow peer
+	// resynced (SlowPeerResync), only once the store is reported, so a peer
+	// that joins meanwhile is sent no repair before the store holds it. After
+	// a failed store they are answered as the room then stands, the repair
+	// included: the room holds content no store holds, as AnswerOnceStored
+	// says.
 	//
 	// Only those relays wait. A later frame of the room, of the same peer or
 	// another, is relayed as soon as the room applies it, while an earlier
@@ -1260,11 +1268,17 @@ type Server struct {
 	// time to every edit of the room while a repair waits, and a failed
 	// store would stop the room's relays. After a failed store a peer keeps
 	// pending what builds on the commit it was never sent until it syncs
-	// with the room again.
+	// with the room again. A commit whose store is first reported failed is
+	// relayed to no peer even when a retry stores it later, as a coalesced
+	// batch's write is retried (PersistCoalesceWindow); with coalescing each
+	// held relay waits for its batch's write.
 	//
 	// It does not apply to Apply's writes or to an update the cluster relay
-	// delivers. It is off by default, and a server without it, or without
-	// one of the options it needs, relays as before.
+	// delivers, and it holds nothing a cluster relay publishes: with a
+	// cluster relay each commit is published to the other nodes as it
+	// commits, before its store, and they relay it to their peers at once.
+	// It is off by default, and a server without it, or without one of the
+	// options it needs, relays as before.
 	RelayRewrittenOnceStored bool
 
 	// AnswerParkedNotApplied, when true, answers SyncStatus(0) for a peer's

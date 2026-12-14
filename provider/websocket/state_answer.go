@@ -102,8 +102,12 @@ var errStateAnswerPanic = errors.New("ygo/websocket: OnStateAnswer panicked")
 // answerSyncStep1 answers step1, a peer's SyncStep1 message, with the series
 // of sync messages carrying what its sender is missing, through
 // Server.OnStateAnswer when one is set. A message the server cannot encode is
-// dropped and logged, as it is without a hook.
+// dropped and logged, as it is without a hook. Under
+// Server.RelayRewrittenOnceStored it first waits, on the peer's read loop,
+// until no commit whose relay waits for its store does (awaitHeldRelays),
+// so the answer carries no repair the store does not hold yet.
 func (p *peer) answerSyncStep1(step1 []byte) {
+	p.awaitHeldRelays(nil)
 	release, closeWith := p.beginStateAnswer(step1)
 	if closeWith != nil {
 		p.enqueueClose(closeWith.Code, closeWith.Reason)

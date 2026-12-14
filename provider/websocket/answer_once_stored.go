@@ -60,17 +60,15 @@ func (s *Server) storeOne(ctx context.Context, name string, update []byte) (bool
 func updateKey(update []byte) *byte { return unsafe.SliceData(update) }
 
 // noteStored records whether update, a commit of r, was stored, and sends
-// the relay and the answers that waited for it (roomStores). A second call
-// for the same update finds nothing. It runs on the persistence worker's
-// goroutine, or on the committing one for a retired room's write
-// (persistStranded).
+// the relay and the answers that waited for it (roomStores.settle). A
+// second call for the same update finds nothing. It runs on the
+// persistence worker's goroutine, or on the committing one for a retired
+// room's write (persistStranded).
 func (s *Server) noteStored(r *room, update []byte, stored bool) {
 	if !s.answersOnceStored() || len(update) == 0 {
 		return
 	}
-	for _, then := range r.stores.settle(update, stored) {
-		then()
-	}
+	r.stores.settle(update, stored)
 }
 
 // armStore is the first step of the room's persistence observer, which runs
@@ -103,6 +101,11 @@ func (s *Server) armStore(r *room, update []byte, origin any) {
 // stores, as a frame that commits takes its own; and an edit the room holds
 // only because a commit that was not stored put it there is never answered
 // applied. A room loaded again is a new instance and starts clean.
+//
+// Under RelayRewrittenOnceStored it also holds the relay of a rewritten
+// commit until its store is reported (relayOnceStored), and holds back the
+// answers of the room's state to a peer while such a commit may wait
+// (holds).
 type roomStores struct {
 	mu       sync.Mutex
 	numbered uint64               // commits numbered so far
@@ -110,17 +113,29 @@ type roomStores struct {
 	queue    []*openStore         // the same and settled ones, in number order, from the oldest not settled
 	waits    []storesWait         // answers waiting, in the order of through
 	unstored atomic.Bool          // a commit of the room instance was not stored
-	// kept is, under RelayRewrittenOnceStored, the commit each origin - a
-	// peer, or a guarded landing - made last, until its relay claims it.
-	kept map[any]*openStore
+	// kept is each origin's commits that arm kept and its relay has not
+	// claimed yet: a peer's, or a guarded landing's.
+	kept map[any][]*openStore
+	// held is the kept commits that hold state answers back: each until its
+	// store is reported or its relay is found not to wait for it.
+	held map[*openStore]struct{}
+	// run is held from the release of a relay or an answer until it has
+	// run: settle takes it before it frees mu, so an answer that after or
+	// relayOnceStored finds ready runs only once what an earlier settle
+	// released has.
+	run sync.Mutex
 }
 
 // openStore is one commit whose store the answers wait for, and, once it is
-// settled, whether it was stored. relay is the relay waiting for it.
+// settled, whether it was stored. relay is the relay waiting for it. A kept
+// commit holds state answers back (roomStores.holds) until released closes
+// hold.
 type openStore struct {
 	n               uint64
 	settled, stored bool
+	key             *byte
 	relay           func()
+	hold            chan struct{}
 }
 
 // storesWait is an answer waiting until every commit up to through is settled.
@@ -135,37 +150,80 @@ func (rs *roomStores) arm(update []byte, origin any) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.numbered++
-	o := &openStore{n: rs.numbered}
+	o := &openStore{n: rs.numbered, key: updateKey(update)}
 	if rs.open == nil {
 		rs.open = make(map[*byte]*openStore)
 	}
-	rs.open[updateKey(update)] = o
+	rs.open[o.key] = o
 	rs.queue = append(rs.queue, o)
 	if origin != nil {
 		if rs.kept == nil {
-			rs.kept = make(map[any]*openStore)
+			rs.kept, rs.held = make(map[any][]*openStore), make(map[*openStore]struct{})
 		}
-		rs.kept[origin] = o
+		o.hold = make(chan struct{})
+		rs.kept[origin] = append(rs.kept[origin], o)
+		rs.held[o] = struct{}{}
 	}
 }
 
-// claim takes the commit arm kept for origin, nil when it kept none. A
-// peer's apply claims after it returns and a guarded landing in its
-// OnGuardedCommit observer, which runs after the persistence observer, so
-// the store of the commit may already be settled, which the openStore
-// still records.
-func (rs *roomStores) claim(origin any) *openStore {
+// claim takes the commit update that arm kept for origin, nil when it kept
+// none, and releases every other commit kept for origin, as one made under
+// the same origin outside the apply, by a hook say. A peer's apply claims
+// after it returns and a guarded landing in its OnGuardedCommit observer,
+// which runs after the persistence observer, so the store of the commit may
+// already be settled, which the openStore still records. A claimed commit
+// holds state answers back until its store is reported or release says its
+// relay does not wait for it.
+func (rs *roomStores) claim(origin any, update []byte) *openStore {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	o := rs.kept[origin]
+	var claimed *openStore
+	for _, o := range rs.kept[origin] {
+		if len(update) > 0 && o.key == updateKey(update) {
+			claimed = o
+		} else {
+			rs.releaseLocked(o)
+		}
+	}
 	delete(rs.kept, origin)
-	return o
+	return claimed
+}
+
+// release says o's relay does not wait for its store: o no longer holds
+// state answers back.
+func (rs *roomStores) release(o *openStore) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.releaseLocked(o)
+}
+
+func (rs *roomStores) releaseLocked(o *openStore) {
+	if o.hold != nil {
+		close(o.hold)
+		o.hold = nil
+		delete(rs.held, o)
+	}
+}
+
+// holds is a channel for each kept commit that holds state answers back,
+// closed once it no longer does.
+func (rs *roomStores) holds() []chan struct{} {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if len(rs.held) == 0 {
+		return nil
+	}
+	holds := make([]chan struct{}, 0, len(rs.held))
+	for o := range rs.held {
+		holds = append(holds, o.hold)
+	}
+	return holds
 }
 
 // relayOnceStored runs relay once o's commit is stored, at once when it
-// already is, and never when it was not stored. It runs before any answer
-// the same store releases (settle), so a sender is sent the commit before
-// its answer.
+// already is, and never when it was not stored. A relay runs before an
+// answer released by the same store or after it (run), so a sender is sent
+// its commit before its answer and before a close queued behind it.
 func (rs *roomStores) relayOnceStored(o *openStore, relay func()) {
 	rs.mu.Lock()
 	if !o.settled {
@@ -173,24 +231,26 @@ func (rs *roomStores) relayOnceStored(o *openStore, relay func()) {
 		rs.mu.Unlock()
 		return
 	}
-	stored := o.stored
-	rs.mu.Unlock()
-	if stored {
-		relay()
+	if !o.stored {
+		rs.mu.Unlock()
+		return
 	}
+	rs.run.Lock()
+	rs.mu.Unlock()
+	defer rs.run.Unlock()
+	relay()
 }
 
-// settle records whether update was stored and returns what it releases,
-// for the caller to run once the record's lock is free: the relay waiting
-// for update when it was stored, then the answers.
-func (rs *roomStores) settle(update []byte, stored bool) []func() {
+// settle records whether update was stored and runs what it releases: the
+// relay waiting for update when it was stored, then the answers.
+func (rs *roomStores) settle(update []byte, stored bool) {
 	rs.mu.Lock()
-	defer rs.mu.Unlock()
 	o, ok := rs.open[updateKey(update)]
 	if !ok {
-		return nil
+		rs.mu.Unlock()
+		return
 	}
-	delete(rs.open, updateKey(update))
+	delete(rs.open, o.key)
 	o.settled, o.stored = true, stored
 	if !stored {
 		rs.unstored.Store(true)
@@ -208,38 +268,72 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 		ready = append(ready, o.relay)
 	}
 	o.relay = nil
+	// Once the store is reported a state answer may carry the commit,
+	// whether or not its relay was decided yet.
+	rs.releaseLocked(o)
 	for len(rs.waits) > 0 && rs.waits[0].through <= through {
 		ready = append(ready, rs.waits[0].then)
 		rs.waits[0] = storesWait{}
 		rs.waits = rs.waits[1:]
 	}
-	return ready
+	rs.run.Lock()
+	rs.mu.Unlock()
+	defer rs.run.Unlock()
+	for _, then := range ready {
+		then()
+	}
 }
 
 // after runs then once every commit numbered so far is settled, at once when
 // every one is.
 func (rs *roomStores) after(then func()) {
 	rs.mu.Lock()
-	if len(rs.queue) == 0 {
+	if len(rs.queue) > 0 {
+		rs.waits = append(rs.waits, storesWait{through: rs.numbered, then: then})
 		rs.mu.Unlock()
-		then()
 		return
 	}
-	rs.waits = append(rs.waits, storesWait{through: rs.numbered, then: then})
+	rs.run.Lock()
 	rs.mu.Unlock()
+	defer rs.run.Unlock()
+	then()
 }
 
 // answerOnceStored resolves a, a frame's SyncStatus, with applied and
 // closeWith once every commit of the room numbered by now is stored or
 // known not to be (roomStores.after): the frame's own commit when it made
 // one, and every other commit that may have put in the room what the frame
-// carries. An answer of 0 needs no store, and is ready at once.
-func (p *peer) answerOnceStored(a *peerAnswer, applied bool, closeWith *PeerClose) {
-	if !applied {
+// carries. An answer of 0 needs no store, and is ready at once, unless the
+// frame's relay waits for its store (held), which the answer must not
+// overtake.
+func (p *peer) answerOnceStored(a *peerAnswer, applied, held bool, closeWith *PeerClose) {
+	if !applied && !held {
 		p.resolveAnswer(a, false, closeWith)
 		return
 	}
-	p.room.stores.after(func() { p.resolveAnswer(a, true, closeWith) })
+	p.room.stores.after(func() { p.resolveAnswer(a, applied, closeWith) })
+}
+
+// awaitHeldRelays returns once no commit whose relay may wait for its store
+// under RelayRewrittenOnceStored when it was called still waits, so that an
+// answer of the room's state sends no repair before the store holds it, or
+// once the room's persistence worker retires, or stop closes; it reports
+// whether stop closed. A commit whose store failed stops holding too, and
+// the state is answered as the room then stands.
+func (p *peer) awaitHeldRelays(stop <-chan struct{}) bool {
+	if !p.server.relaysOnceStored() {
+		return false
+	}
+	for _, hold := range p.room.stores.holds() {
+		select {
+		case <-hold:
+		case <-p.room.persistRetire:
+			return false
+		case <-stop:
+			return true
+		}
+	}
+	return false
 }
 
 // peerAnswers is what a peer is owed under AnswerOnceStored, in the order its

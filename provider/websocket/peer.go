@@ -303,7 +303,7 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 		if p.hocuspocusFraming {
 			held := subType == ygsync.MsgSyncStep2 && !p.server.readOnlyStep2TooLong(update) && p.roomHolds(update)
 			if p.server.answersOnceStored() {
-				p.answerOnceStored(p.reserveAnswer(), held, nil)
+				p.answerOnceStored(p.reserveAnswer(), held, false, nil)
 			} else {
 				p.sendSyncStatus(held)
 			}
@@ -318,17 +318,27 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	// commit, where the committer may hold what the worker waits on.
 	p.room.awaitPersistence()
 	applied, out, closeWith := p.applyPeerUpdate(subType, update)
+	holding := p.server.relaysOnceStored()
 	var stored *openStore
-	if p.server.relaysOnceStored() {
-		stored = p.room.stores.claim(p)
+	if holding {
+		stored = p.room.stores.claim(p, out.Integrated)
 	}
+	held := false
 	if applied {
 		switch {
 		case p.server.RelayIntegratedOnly && p.server.RelayRewrittenApplies && out.Rewritten:
-			if integrated := out.Integrated; integrated != nil && stored != nil {
-				p.room.stores.relayOnceStored(stored, func() { p.broadcastUpdate(integrated, false) })
-			} else if integrated != nil {
+			integrated := out.Integrated
+			switch {
+			case integrated == nil:
+			case !holding:
 				p.broadcastUpdate(integrated, false)
+			case stored != nil:
+				held = true
+				p.room.stores.relayOnceStored(stored, func() { p.broadcastUpdate(integrated, false) })
+			default:
+				// Without the record of its store the commit could go out
+				// before the store holds it, or after a store that failed.
+				p.server.log().Debug("relayed a rewritten commit to no peer: its store is not recorded", "room", p.roomName)
 			}
 		case p.server.RelayIntegratedOnly:
 			if out.Integrated != nil {
@@ -337,6 +347,9 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 		case !out.Held:
 			p.broadcastSync(payload)
 		}
+	}
+	if stored != nil && !held {
+		p.room.stores.release(stored)
 	}
 	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
 	if answer == nil {
@@ -356,7 +369,7 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 		// waits for the answers before it.
 		p.inputClosed.Store(true)
 	}
-	p.answerOnceStored(answer, ok, closeWith)
+	p.answerOnceStored(answer, ok, held, closeWith)
 }
 
 // readOnlyStep2TooLong is whether a read-only peer's SyncStep2 update is
@@ -845,6 +858,10 @@ func (p *peer) handleDisconnect() {
 		// (crdt.Doc.ForgetParkedOrigin), and with it its connection and
 		// buffers, rather than keeping it for as long as what it parked stays.
 		rm.doc.ForgetParkedOrigin(p)
+		// Nor will its relay claim a commit kept for it (roomStores.claim).
+		if p.server.relaysOnceStored() {
+			rm.stores.claim(p, nil)
+		}
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.
@@ -1422,7 +1439,10 @@ func (p *peer) setReadLoopDeadline(t time.Time) error {
 // when a broadcast was dropped under SlowPeerResync and the write queue has since
 // drained. The full state supersedes the dropped incremental updates, so the peer
 // converges without a reconnect. Returns false if the connection is dead and the
-// writer goroutine should exit.
+// writer goroutine should exit. Under Server.RelayRewrittenOnceStored the
+// resync first waits until no commit whose relay waits for its store does
+// (awaitHeldRelays), as an answer to a SyncStep1 does, or until the read
+// loop ends.
 //
 // This runs only in the runWriter goroutine, so the frame writes here cannot race
 // another conn writer; wmu is taken only to read the closed/needsResync flags,
@@ -1438,6 +1458,9 @@ func (p *peer) maybeResync() bool {
 	}
 	p.needsResync = false
 	p.wmu.Unlock()
+	if p.awaitHeldRelays(p.done) {
+		return true
+	}
 
 	// Build resync frames without holding wmu: crdt.Doc and Awareness are
 	// internally synchronised.
