@@ -440,26 +440,30 @@ func TestInteg_RelayRewrittenOnceStored_ARepairedFrameIsRelayedOnceStored(t *tes
 	}
 }
 
-// syncSteps2 reads conn's frames on a goroutine of its own and hands on each
-// SyncStep2 it reads, so a test can tell that none came within a bound and
-// then read the one that comes later, which a read that timed out on conn
-// itself could not.
-func syncSteps2(t *testing.T, conn *gws.Conn) <-chan []byte {
+// syncContent reads conn's frames on a goroutine of its own and hands on the
+// body of each sync frame that carries content - an Update, or a SyncStep2,
+// as a state answer sends its structs in Updates and ends with a SyncStep2
+// (ygsync.EncodeSyncStep2Split) - and, as nil, each Pong. So a test can tell
+// that none came within a bound and then read the ones that come later,
+// which a read that timed out on conn itself could not.
+func syncContent(t *testing.T, conn *gws.Conn) <-chan []byte {
 	t.Helper()
-	steps := make(chan []byte, 16)
+	frames := make(chan []byte, 16)
 	go func() {
-		defer close(steps)
+		defer close(frames)
 		for {
 			tag, body, err := hpRead(conn, "room", 10*time.Second)
 			if err != nil {
 				return
 			}
-			if kind, _, err := ygsync.ReadSyncMessage(body); tag == tagSync && err == nil && kind == ygsync.MsgSyncStep2 {
-				steps <- body
+			if tag == tagPong {
+				frames <- nil
+			} else if kind, _, err := ygsync.ReadSyncMessage(body); tag == tagSync && err == nil && kind != ygsync.MsgSyncStep1 {
+				frames <- body
 			}
 		}
 	}()
-	return steps
+	return frames
 }
 
 // Under RelayRewrittenOnceStored a peer that joins while a rewritten commit
@@ -477,23 +481,35 @@ func TestInteg_RelayRewrittenOnceStored_AJoinerIsAnsweredOnceTheStoreIsReported(
 			gate.waitStore(t)
 			joinerDoc := crdt.New(crdt.WithClientID(4))
 			joiner := dialReadOnly(t, ts, "room", false)
-			steps := syncSteps2(t, joiner)
+			frames := syncContent(t, joiner)
 			hpSend(t, joiner, "room", tagSync, ygsync.EncodeSyncStep1(joinerDoc))
 			select {
-			case <-steps:
+			case <-frames:
 				t.Fatal("the joiner is sent the room's state while a rewritten commit waits for its store")
 			case <-time.After(300 * time.Millisecond):
 			}
 
 			gate.release <- verdict
-			select {
-			case step2, ok := <-steps:
-				require.True(t, ok, "the joiner's connection ended unanswered")
-				_, err := ygsync.ApplySyncMessage(joinerDoc, step2, nil)
-				require.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("the joiner is not answered once the store is reported")
+			// The read loop answers the Ping once it has answered the
+			// SyncStep1 before it, with every frame of the room's state.
+			hpSend(t, joiner, "room", tagPing, nil)
+			answered := 0
+			for done := false; !done; {
+				select {
+				case frame, ok := <-frames:
+					require.True(t, ok, "the joiner's connection ended unanswered")
+					if frame == nil {
+						done = true
+						break
+					}
+					_, err := ygsync.ApplySyncMessage(joinerDoc, frame, nil)
+					require.NoError(t, err)
+					answered++
+				case <-time.After(5 * time.Second):
+					t.Fatal("the joiner is not answered once the store is reported")
+				}
 			}
+			require.NotZero(t, answered, "the joiner is sent the room's state")
 			names, _ := repairShape(t, joinerDoc)
 			require.Equal(t, []string{"paragraph", "bulletList"}, names, "the joiner holds the room's list item, repaired")
 		})
