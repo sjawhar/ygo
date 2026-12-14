@@ -267,71 +267,128 @@ func TestUnit_DeleteFilter_ADroppedSubtreeKeepsTheItemWhole(t *testing.T) {
 	}
 }
 
-// DeletedChildren names the deleted children of a type's sequence, one ID a
-// clock: the paragraphs a writer deleted, also once the GC has collected
-// them, each character of a deleted run of text, and not a keyed
-// attribute's earlier value. In a delete filter a child the update deletes
-// is not deleted yet, so it is not named; once the apply has committed it
-// is.
-func TestUnit_ApplyView_DeletedChildren_NamesATypesDeletedChildren(t *testing.T) {
+// DeletedChildren names the children of a type's sequence deleted before
+// the view's transaction began, one ID a clock, in document order: a
+// fragment's deleted element, a list item's deleted paragraphs, also once
+// the GC has collected them, and each character of a deleted run of text
+// with the format marks its deletion took out; not a keyed attribute's
+// earlier value. A type the GC collected names nothing. In a remote apply's
+// delete filter and repair a child the apply integrated is not named - one
+// that arrived deleted from a sender whose GC collected it, or that was
+// inserted into a type already deleted - nor one the apply deleted; Doc.View,
+// tied to no transaction, names them once the apply has committed.
+func TestUnit_ApplyView_DeletedChildren_NamesTheChildrenDeletedBeforeTheApply(t *testing.T) {
 	w := New(WithClientID(1), WithGC(false))
 	frag := w.GetXmlFragment(repairRoot)
 	text := w.GetText("t")
-	item := NewYXmlElement("listItem")
+	heading, item := NewYXmlElement("heading"), NewYXmlElement("listItem")
+	paragraphs := []*YXmlElement{NewYXmlElement("paragraph"), NewYXmlElement("paragraph"), NewYXmlElement("paragraph")}
 	w.Transact(func(tx *Transaction) {
-		frag.InsertElement(tx, 0, item)
+		frag.InsertElement(tx, 0, heading)
+		frag.InsertElement(tx, 1, item)
 		item.SetAttribute(tx, "checked", "false")
-		for i, name := range []string{"paragraph", "paragraph", "paragraph", "bulletList"} {
-			item.InsertElement(tx, i, NewYXmlElement(name))
+		for i, child := range append(paragraphs, NewYXmlElement("bulletList")) {
+			item.InsertElement(tx, i, child)
 		}
-		text.Insert(tx, 0, "abc", nil)
+		paragraphs[0].InsertText(tx, 0, NewYXmlText())
+		text.Insert(tx, 0, "ab", nil)
+		text.Insert(tx, 2, "c", Attributes{"bold": true})
 	})
-	itemID, textID := item.item.ID, text.start.ID
-	var children []ID
-	for _, child := range item.Children() {
-		children = append(children, child.(*YXmlElement).item.ID)
+	early := EncodeStateAsUpdateV1(w, nil)
+	headingID, itemID := heading.item.ID, item.item.ID
+	p0, p1, p2 := paragraphs[0].item.ID, paragraphs[1].item.ID, paragraphs[2].item.ID
+	pText := paragraphs[0].Children()[0].(*YXmlText).item.ID
+	var textIDs []ID
+	var kinds []string
+	for it := text.start; it != nil; it = it.Right {
+		kinds = append(kinds, reflect.TypeOf(it.Content).String())
+		for clock := it.ID.Clock; clock < it.ID.Clock+it.Content.Len(); clock++ {
+			textIDs = append(textIDs, ID{Client: 1, Clock: clock})
+		}
+	}
+	if want := []string{"*crdt.ContentString", "*crdt.ContentFormat", "*crdt.ContentString", "*crdt.ContentFormat"}; !reflect.DeepEqual(kinds, want) || len(textIDs) != 5 {
+		t.Fatalf("the text holds %v over %d clocks, want %v over 5", kinds, len(textIDs), want)
 	}
 	w.Transact(func(tx *Transaction) {
 		item.SetAttribute(tx, "checked", "true")
 		item.Delete(tx, 0, 2)
-		text.Delete(tx, 0, 2)
+		frag.Delete(tx, 0, 1)
+		text.Delete(tx, 0, 3)
 	})
 	base := EncodeStateAsUpdateV1(w, nil)
-	deletion := pageEdit(t, base, func(tx *Transaction) {
-		tx.GetXmlFragment(repairRoot).Children()[0].(*YXmlElement).Delete(tx, 0, 1)
+
+	page := New(WithClientID(2), WithGC(true))
+	judgedApply(t, page, early, nil)
+	sv := page.StateVector()
+	var arrivedDeleted, intoDeleted ID
+	page.Transact(func(tx *Transaction) {
+		pageItem := tx.GetXmlFragment(repairRoot).Children()[1].(*YXmlElement)
+		x := NewYXmlElement("paragraph")
+		pageItem.InsertElement(tx, 3, x)
+		arrivedDeleted = x.item.ID
+		pageItem.Delete(tx, 3, 1)
+		pageItem.Delete(tx, 2, 1)
+		hardBreak := NewYXmlElement("hardBreak")
+		pageItem.Children()[0].(*YXmlElement).InsertElement(tx, 1, hardBreak)
+		intoDeleted = hardBreak.item.ID
 	})
-	deletedChildren := func(v *ApplyView) []ID {
-		typ, ok := v.TypeByID(itemID)
+	frame := EncodeStateAsUpdateV1(page, sv)
+
+	children := func(v *ApplyView, id ID) []ID {
+		typ, ok := v.TypeByID(id)
 		if !ok {
-			t.Fatal("the view finds no list item")
+			return nil
 		}
 		return v.DeletedChildren(typ)
 	}
-	wantText := []ID{textID, {Client: 1, Clock: textID.Clock + 1}}
 	for _, gc := range []bool{false, true} {
-		var inFilter []ID
-		room := New(WithClientID(9), WithGC(gc), WithDeleteFilter(func(_ any, v *ApplyView, _ *IDSet) *IDSet {
-			inFilter = deletedChildren(v)
-			return nil
-		}))
+		var inFilter, inRepair [2][]ID
+		read := func(v *ApplyView) [2][]ID { return [2][]ID{children(v, itemID), children(v, p0)} }
+		room := New(WithClientID(9), WithGC(gc),
+			WithDeleteFilter(func(origin any, v *ApplyView, _ *IDSet) *IDSet {
+				if origin == "page" {
+					inFilter = read(v)
+				}
+				return nil
+			}),
+			WithApplyRepair(func(txn *Transaction, v *ApplyView) error {
+				if txn.Origin == "page" {
+					inRepair = read(v)
+				}
+				return nil
+			}))
+		judgedApply(t, room, early, "load")
+		var firstParagraph SharedType
+		room.View(func(v *ApplyView) { firstParagraph, _ = v.TypeByID(p0) })
 		judgedApply(t, room, base, "load")
-		if _, collected := room.store.Find(children[0]).Content.(*ContentDeleted); collected != gc {
+		if _, collected := room.store.Find(p0).Content.(*ContentDeleted); collected != gc {
 			t.Fatalf("gc=%t: the first paragraph is collected: %t", gc, collected)
 		}
-		var loaded, deletedText []ID
-		roomText := room.GetText("t")
-		room.View(func(v *ApplyView) {
-			loaded, deletedText = deletedChildren(v), v.DeletedChildren(roomText)
-		})
-		if !reflect.DeepEqual(loaded, children[:2]) || !reflect.DeepEqual(deletedText, wantText) {
-			t.Fatalf("gc=%t: the deleted children are %v of the list item and %v of the text, want the two paragraphs %v and the characters %v",
-				gc, loaded, deletedText, children[:2], wantText)
+		var underCollected []ID
+		if !gc {
+			underCollected = []ID{pText}
 		}
-		judgedApply(t, room, deletion, "page")
-		var after []ID
-		room.View(func(v *ApplyView) { after = deletedChildren(v) })
-		if !reflect.DeepEqual(inFilter, children[:2]) || !reflect.DeepEqual(after, children[:3]) {
-			t.Fatalf("gc=%t: the filter is told %v and the view after the apply %v, want %v and %v", gc, inFilter, after, children[:2], children[:3])
+		roomFrag, roomText := room.GetXmlFragment(repairRoot), room.GetText("t")
+		var loaded [4][]ID
+		room.View(func(v *ApplyView) {
+			loaded = [4][]ID{v.DeletedChildren(roomFrag), v.DeletedChildren(roomText), children(v, itemID), v.DeletedChildren(firstParagraph)}
+		})
+		if want := [4][]ID{{headingID}, textIDs, {p0, p1}, underCollected}; !reflect.DeepEqual(loaded, want) {
+			t.Fatalf("gc=%t: the fragment, text, list item and first paragraph name %v, want %v", gc, loaded, want)
+		}
+
+		judgedApply(t, room, frame, "page")
+		if want := [2][]ID{{p0, p1}, underCollected}; !reflect.DeepEqual(inFilter, want) || !reflect.DeepEqual(inRepair, want) {
+			t.Fatalf("gc=%t: the filter is told %v and the repair %v, want %v: nothing the apply brought or deleted", gc, inFilter, inRepair, want)
+		}
+		var after [2][]ID
+		room.View(func(v *ApplyView) { after = [2][]ID{children(v, itemID), v.DeletedChildren(firstParagraph)} })
+		wantAfter := [2][]ID{{p0, p1, p2, arrivedDeleted}, nil}
+		if !gc {
+			wantAfter[1] = []ID{pText, intoDeleted}
+		}
+		if !reflect.DeepEqual(after, wantAfter) {
+			t.Fatalf("gc=%t: once the apply has committed the list item and first paragraph name %v, want %v", gc, after, wantAfter)
 		}
 	}
 }
