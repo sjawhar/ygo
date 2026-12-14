@@ -263,7 +263,8 @@ func (p *peer) handleMessage(data []byte) {
 // the room's pending queue landed something (crdt.ApplyOutcome.Drained): the
 // sender lacks what waited in the queue, which was relayed to nobody, and
 // with Server.RelayRewrittenApplies an update the room's document rewrote
-// (crdt.ApplyOutcome.Rewritten) goes to every peer, the sender included. A
+// (crdt.ApplyOutcome.Rewritten) goes to every peer, the sender included,
+// under Server.RelayRewrittenOnceStored once its commit is stored. A
 // read-only peer's update is neither applied nor broadcast (#59). An update
 // the hook refused is not broadcast, and the peer is then closed (see
 // PeerUpdateHook).
@@ -291,7 +292,8 @@ func (p *peer) handleMessage(data []byte) {
 // persistence has reported the store of every commit the room had made by
 // then - the frame's own when its apply made one, and the newest store still
 // running when it made none - and goes out as 0 once a commit of the room
-// instance was not stored (roomStores); the relay does not wait. The answers
+// instance was not stored (roomStores); the relay does not wait, but under
+// Server.RelayRewrittenOnceStored a rewritten commit's does. The answers
 // still go out in the order the frames arrived, a read-only peer's included
 // (a peer an in-band Auth made read-only can still be owed answers), and the
 // close of a peer whose update the hook refused goes out after them
@@ -315,12 +317,18 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	// Storage lag slows a fast peer here, before the apply and not inside its
 	// commit, where the committer may hold what the worker waits on.
 	p.room.awaitPersistence()
-	applied, out, closeWith := p.applyPeerUpdate(update)
+	applied, out, closeWith := p.applyPeerUpdate(subType, update)
+	var stored *openStore
+	if p.server.relaysOnceStored() {
+		stored = p.room.stores.claim(p)
+	}
 	if applied {
 		switch {
 		case p.server.RelayIntegratedOnly && p.server.RelayRewrittenApplies && out.Rewritten:
-			if out.Integrated != nil {
-				p.broadcastUpdate(out.Integrated, false)
+			if integrated := out.Integrated; integrated != nil && stored != nil {
+				p.room.stores.relayOnceStored(stored, func() { p.broadcastUpdate(integrated, false) })
+			} else if integrated != nil {
+				p.broadcastUpdate(integrated, false)
 			}
 		case p.server.RelayIntegratedOnly:
 			if out.Integrated != nil {

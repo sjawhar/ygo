@@ -1295,14 +1295,15 @@ type Server struct {
 	// included, as the room holds content no store holds; a room loaded
 	// again starts clean. Only the answer waits: the update is relayed to
 	// the room's other peers as soon as it integrates, as without the
-	// option. Each peer's answers still go out in the order its frames
-	// arrived, and the close of a peer whose update the OnPeerUpdate hook
-	// refused, or that ClosePeer closes, goes out after the answers before
-	// it. The answer to a coalesced write (PersistCoalesceWindow) waits for
-	// the write that stores its batch, and a coalesced batch whose write
-	// failed counts as not stored though a retry may store it later. It is
-	// off by default: a peer is answered as soon as the room applies its
-	// update.
+	// option, unless RelayRewrittenOnceStored holds a rewritten commit's
+	// relay for its store. Each peer's answers still go out in the order
+	// its frames arrived, and the close of a peer whose update the
+	// OnPeerUpdate hook refused, or that ClosePeer closes, goes out after the
+	// answers before it. The answer to a coalesced write
+	// (PersistCoalesceWindow) waits for the write that stores its batch, and
+	// a coalesced batch whose write failed counts as not stored though a
+	// retry may store it later. It is off by default: a peer is answered as
+	// soon as the room applies its update.
 	AnswerOnceStored bool
 
 	// ReadOnlySyncStep2MaxBytes, when positive, answers SyncStatus(0),
@@ -2441,7 +2442,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		r.doc.OnUpdate(func(update []byte, origin any) {
 			// Every commit is a store the answers wait for
 			// (AnswerOnceStored), from before the worker can store it.
-			s.armStore(r, update)
+			s.armStore(r, update, origin)
 			// The enter/leave pair brackets the WHOLE observer, including the
 			// latch reads, so Shutdown can see this goroutine from before it
 			// decides whether it must write. Registering only inside the

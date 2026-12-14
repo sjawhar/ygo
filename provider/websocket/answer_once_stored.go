@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/reearth/ygo/crdt"
 	ygsync "github.com/reearth/ygo/sync"
 )
 
@@ -27,6 +28,12 @@ type PersistenceAdapterStored interface {
 // stores an update, and every answer goes out as without the option.
 func (s *Server) answersOnceStored() bool {
 	return s.AnswerOnceStored && s.persistence != nil
+}
+
+// relaysOnceStored is whether a rewritten commit's relay waits for its
+// store: under RelayRewrittenOnceStored with the options it needs.
+func (s *Server) relaysOnceStored() bool {
+	return s.RelayRewrittenOnceStored && s.RelayIntegratedOnly && s.RelayRewrittenApplies && s.answersOnceStored()
 }
 
 // storeOne is one adapter call for update, the call the persistence worker
@@ -53,9 +60,10 @@ func (s *Server) storeOne(ctx context.Context, name string, update []byte) (bool
 func updateKey(update []byte) *byte { return unsafe.SliceData(update) }
 
 // noteStored records whether update, a commit of r, was stored, and sends
-// the answers that waited for it (roomStores). A second call for the same
-// update finds nothing. It runs on the persistence worker's goroutine, or on
-// the committing one for a retired room's write (persistStranded).
+// the relay and the answers that waited for it (roomStores). A second call
+// for the same update finds nothing. It runs on the persistence worker's
+// goroutine, or on the committing one for a retired room's write
+// (persistStranded).
 func (s *Server) noteStored(r *room, update []byte, stored bool) {
 	if !s.answersOnceStored() || len(update) == 0 {
 		return
@@ -68,11 +76,20 @@ func (s *Server) noteStored(r *room, update []byte, stored bool) {
 // armStore is the first step of the room's persistence observer, which runs
 // on the committing goroutine before the update reaches the worker: every
 // commit of the room, whoever made it, is a store the answers wait for.
-func (s *Server) armStore(r *room, update []byte) {
+// Under RelayRewrittenOnceStored the commit of a peer's apply or of a
+// guarded landing is kept for its relay to claim (roomStores.claim).
+func (s *Server) armStore(r *room, update []byte, origin any) {
 	if !s.answersOnceStored() || len(update) == 0 {
 		return
 	}
-	r.stores.arm(update)
+	var kept any
+	if s.relaysOnceStored() {
+		switch origin.(type) {
+		case *peer, *crdt.GuardedLanding:
+			kept = origin
+		}
+	}
+	r.stores.arm(update, kept)
 }
 
 // roomStores is a room instance's record, under AnswerOnceStored, of the
@@ -93,12 +110,17 @@ type roomStores struct {
 	queue    []*openStore         // the same and settled ones, in number order, from the oldest not settled
 	waits    []storesWait         // answers waiting, in the order of through
 	unstored atomic.Bool          // a commit of the room instance was not stored
+	// kept is, under RelayRewrittenOnceStored, the commit each origin - a
+	// peer, or a guarded landing - made last, until its relay claims it.
+	kept map[any]*openStore
 }
 
-// openStore is one commit whose store the answers wait for.
+// openStore is one commit whose store the answers wait for, and, once it is
+// settled, whether it was stored. relay is the relay waiting for it.
 type openStore struct {
-	n       uint64
-	settled bool
+	n               uint64
+	settled, stored bool
+	relay           func()
 }
 
 // storesWait is an answer waiting until every commit up to through is settled.
@@ -107,8 +129,9 @@ type storesWait struct {
 	then    func()
 }
 
-// arm numbers update, a commit of the room.
-func (rs *roomStores) arm(update []byte) {
+// arm numbers update, a commit of the room, and keeps it for origin's relay
+// when origin is not nil.
+func (rs *roomStores) arm(update []byte, origin any) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.numbered++
@@ -118,10 +141,48 @@ func (rs *roomStores) arm(update []byte) {
 	}
 	rs.open[updateKey(update)] = o
 	rs.queue = append(rs.queue, o)
+	if origin != nil {
+		if rs.kept == nil {
+			rs.kept = make(map[any]*openStore)
+		}
+		rs.kept[origin] = o
+	}
 }
 
-// settle records whether update was stored and returns the answers it
-// releases, for the caller to send once the record's lock is free.
+// claim takes the commit arm kept for origin, nil when it kept none. A
+// peer's apply claims after it returns and a guarded landing in its
+// OnGuardedCommit observer, which runs after the persistence observer, so
+// the store of the commit may already be settled, which the openStore
+// still records.
+func (rs *roomStores) claim(origin any) *openStore {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	o := rs.kept[origin]
+	delete(rs.kept, origin)
+	return o
+}
+
+// relayOnceStored runs relay once o's commit is stored, at once when it
+// already is, and never when it was not stored. It runs before any answer
+// the same store releases (settle), so a sender is sent the commit before
+// its answer.
+func (rs *roomStores) relayOnceStored(o *openStore, relay func()) {
+	rs.mu.Lock()
+	if !o.settled {
+		o.relay = relay
+		rs.mu.Unlock()
+		return
+	}
+	stored := o.stored
+	rs.mu.Unlock()
+	if stored {
+		relay()
+	}
+}
+
+// settle records whether update was stored and returns what it releases,
+// for the caller to run once the record's lock is free: the relay waiting
+// for update when it was stored, then the answers.
 func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -130,7 +191,7 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 		return nil
 	}
 	delete(rs.open, updateKey(update))
-	o.settled = true
+	o.settled, o.stored = true, stored
 	if !stored {
 		rs.unstored.Store(true)
 	}
@@ -143,6 +204,10 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 		through = rs.queue[0].n - 1
 	}
 	var ready []func()
+	if o.relay != nil && stored {
+		ready = append(ready, o.relay)
+	}
+	o.relay = nil
 	for len(rs.waits) > 0 && rs.waits[0].through <= through {
 		ready = append(ready, rs.waits[0].then)
 		rs.waits[0] = storesWait{}

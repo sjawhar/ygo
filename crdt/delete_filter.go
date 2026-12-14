@@ -222,6 +222,28 @@ func (v *ApplyView) SubtreeIDs(t SharedType) *IDSet {
 	return out
 }
 
+// DeletedChildren is the IDs of t's deleted children as the view sees the
+// document, in document order: the items of t's sequence - an array's
+// values, a text's characters, embeds and format marks, an XML fragment's
+// or element's nodes - that are deleted, one ID for each clock, so a run
+// of deleted characters names each character. The entries of a map and an
+// element's attributes, with their earlier values, are not children and
+// are not named. A child the GC collected (WithGC) is named while t is
+// alive, as the GC keeps a collected child's IDs in t's sequence; under a
+// type the GC collected there is no sequence left, and nothing is named.
+// In a delete filter, which runs before the update's delete set applies, a
+// child the update deletes is not deleted yet, and is not named.
 func (v *ApplyView) DeletedChildren(t SharedType) []ID {
-	return nil
+	at := t.baseType()
+	v.reads(at)
+	var out []ID
+	for item := at.start; item != nil; item = item.Right {
+		if !item.Deleted || item.ParentSub != nil {
+			continue
+		}
+		for clock, end := item.ID.Clock, item.ID.Clock+item.Content.Len(); clock < end; clock++ {
+			out = append(out, ID{Client: item.ID.Client, Clock: clock})
+		}
+	}
+	return out
 }

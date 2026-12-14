@@ -125,7 +125,8 @@ func (d *Doc) SetApplyRepair(fn func(txn *Transaction, view *ApplyView) error) {
 // the store's waiting moves and the transaction's records of moves, of move
 // targets to arbitrate again and of subdocuments, as a whole rollback gives
 // them back (applyJournal.rollBack), while the update stands. It reports
-// the repair's writes on ApplyUpdateV1Outcome's ApplyOutcome.Rewritten.
+// the repair's writes on ApplyUpdateV1Outcome's ApplyOutcome.Rewritten, and
+// on a guarded landing's GuardedLanding.Rewritten.
 func runApplyRepair(txn *Transaction) (err error) {
 	d := txn.doc
 	repair := d.applyRepair
@@ -179,8 +180,13 @@ func runApplyRepair(txn *Transaction) (err error) {
 			txn.boundedApply.journal = nil
 		}
 	}
-	if err == nil && txn.outcome != nil && (d.store.NextClock(d.clientID) != own || deletedSpan(txn.deleteSet) != deleted) {
-		txn.outcome.Rewritten = true
+	if err == nil && (d.store.NextClock(d.clientID) != own || deletedSpan(txn.deleteSet) != deleted) {
+		if txn.outcome != nil {
+			txn.outcome.Rewritten = true
+		}
+		if landing, ok := txn.Origin.(*GuardedLanding); ok {
+			landing.Rewritten = true
+		}
 	}
 	return err
 }

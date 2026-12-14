@@ -102,18 +102,18 @@ func (c *PeerClose) Error() string {
 	return fmt.Sprintf("ygo/websocket: close peer with %d: %s", c.Code, c.Reason)
 }
 
-// applyPeerUpdate applies a read-write peer's update to the room, through
-// Server.OnPeerUpdate when one is set. It reports whether the room applied
-// the update, what the apply did with it (applyToRoom: whether the room
-// already held all of it, and under Server.RelayIntegratedOnly or
-// Server.AnswerParkedNotApplied what it integrated, whether part of it
-// parked and whether the room's document rewrote it), and, when the peer is
-// to be closed, the close's sendable code and reason (see PeerUpdateHook).
-// A hook that panics is recovered and logged; the
-// update stands applied only if the hook's apply applied it. An update whose
-// drain the document's apply check refused stood, and is reported applied
-// (updateStood).
-func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutcome, closeWith *PeerClose) {
+// applyPeerUpdate applies a read-write peer's update, which came in a sync
+// message of type msgType, to the room, through Server.OnPeerUpdate when one
+// is set. It reports whether the room applied the update, what the apply did
+// with it (applyToRoom: whether the room already held all of it, and under
+// Server.RelayIntegratedOnly or Server.AnswerParkedNotApplied what it
+// integrated, whether part of it parked and whether the room's document
+// rewrote it), and, when the peer is to be closed, the close's sendable code
+// and reason (see PeerUpdateHook). A hook that panics is recovered and
+// logged; the update stands applied only if the hook's apply applied it. An
+// update whose drain the document's apply check refused stood, and is
+// reported applied (updateStood).
+func (p *peer) applyPeerUpdate(msgType int, update []byte) (applied bool, out crdt.ApplyOutcome, closeWith *PeerClose) {
 	hook := p.server.OnPeerUpdate
 	if hook == nil {
 		roomOut, err := p.applyToRoom(update)
@@ -153,7 +153,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutco
 	}
 	var hookErr error
 	p.server.safeHook("OnPeerUpdate", func() {
-		hookErr = hook(PeerUpdateInfo{Room: p.roomName, Doc: p.room.doc, Update: update, Origin: p, Context: p.ctx}, apply)
+		hookErr = hook(PeerUpdateInfo{Room: p.roomName, Doc: p.room.doc, Update: update, MessageType: msgType, Origin: p, Context: p.ctx}, apply)
 	})
 	mu.Lock()
 	returned = true

@@ -528,6 +528,8 @@ func (d *Doc) landGuarded() {
 			origin.parents = make(map[ID]ID)
 			origin.source = ready
 			origin.refusedRoots = nil
+			// An attempt refused whole took back what its repair wrote.
+			origin.Rewritten = false
 			err := applyV1Txn(txn, ready.update())
 			origin.source = nil
 			if err == nil {
