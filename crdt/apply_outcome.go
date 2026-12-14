@@ -38,6 +38,7 @@ type ApplyOutcome struct {
 	// ordinary structs and deletions it parked included, guarded structs
 	// excluded; nil otherwise.
 	Landed []byte
+	Rewritten bool
 }
 
 // ApplyUpdateV1Outcome is ApplyUpdateV1Held that also reports what the

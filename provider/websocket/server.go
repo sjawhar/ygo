@@ -1209,6 +1209,8 @@ type Server struct {
 	// parked content included, so the other peers park it as the room does.
 	RelayIntegratedOnly bool
 
+	RelayRewrittenApplies bool
+
 	// AnswerParkedNotApplied, when true, answers SyncStatus(0) for a peer's
 	// update the room applied but left part of parked: a struct of the update,
 	// or a clock it deletes, that waits in the room's pending queue for a
