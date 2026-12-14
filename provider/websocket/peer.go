@@ -261,10 +261,12 @@ func (p *peer) handleMessage(data []byte) {
 // broadcasts what the apply integrated instead (crdt.ApplyOutcome.Integrated),
 // when it integrated anything, and to the sender as well when the drain of
 // the room's pending queue landed something (crdt.ApplyOutcome.Drained): the
-// sender lacks what waited in the queue, which was relayed to nobody. A
-// read-only peer's update is neither applied nor broadcast (#59). An update
-// the hook refused is not broadcast, and the peer is then closed (see
-// PeerUpdateHook).
+// sender lacks what waited in the queue, which was relayed to nobody. With
+// Server.RelayRewrittenApplies an update the room's document rewrote
+// (crdt.ApplyOutcome.Rewritten) is broadcast as what the apply integrated, to
+// every peer, the sender included. A read-only peer's update is neither
+// applied nor broadcast (#59). An update the hook refused is not broadcast,
+// and the peer is then closed (see PeerUpdateHook).
 //
 // On a connection using Hocuspocus framing it answers every such frame with
 // exactly one SyncStatus (tag 8), in the order the frames arrived, so a client
@@ -316,6 +318,10 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	applied, out, closeWith := p.applyPeerUpdate(update)
 	if applied {
 		switch {
+		case p.server.RelayRewrittenApplies && out.Rewritten:
+			if out.Integrated != nil {
+				p.broadcastUpdate(out.Integrated, false)
+			}
 		case p.server.RelayIntegratedOnly:
 			if out.Integrated != nil {
 				p.broadcastUpdate(out.Integrated, !out.Drained)
@@ -353,8 +359,9 @@ func (s *Server) readOnlyStep2TooLong(update []byte) bool {
 
 // applyToRoom applies update to the room's document and reports what the
 // apply did with it: whether the room already held all of it, and, under
-// Server.RelayIntegratedOnly or Server.AnswerParkedNotApplied, what the
-// commit integrated and whether part of the update parked
+// Server.RelayIntegratedOnly, Server.AnswerParkedNotApplied or
+// Server.RelayRewrittenApplies, what the commit integrated, whether part of
+// the update parked and whether the document rewrote it
 // (crdt.ApplyUpdateV1Outcome). When the apply fails after part of the update
 // integrated or parked, it broadcasts that part, and only that part, to the
 // room's other peers, so they hold what the room holds; under
@@ -368,7 +375,7 @@ func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
 		out crdt.ApplyOutcome
 		err error
 	)
-	if p.server.RelayIntegratedOnly || p.server.AnswerParkedNotApplied {
+	if p.server.RelayIntegratedOnly || p.server.AnswerParkedNotApplied || p.server.RelayRewrittenApplies {
 		out, err = crdt.ApplyUpdateV1Outcome(p.room.doc, update, p)
 	} else {
 		out.Landed, out.Held, err = crdt.ApplyUpdateV1Held(p.room.doc, update, p)

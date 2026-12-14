@@ -247,7 +247,7 @@ func TestUnit_ApplyRepair_AGuardedLandingCommitsItsRepair(t *testing.T) {
 	room.GetXmlFragment(repairRoot)
 	room.SetApplyRepair(leadingParagraph(&calls))
 	judgedApply(t, room, u, "page")
-	if s := room.PendingStats(); s.Guarded != 1 {
+	if s := room.PendingStats(); s.Guarded != 2 {
 		t.Fatalf("the page's list item is not guarded: %+v", s)
 	}
 	var landed []byte
@@ -352,10 +352,13 @@ func TestUnit_ApplyRepair_AnErrorRefusesAJudgedApplyWithItsWritesAndItsDrain(t *
 	log := room.OpenUpdateLog()
 	defer log.Close()
 
-	err = ApplyUpdateV1(room, frame, "page")
+	out, err := ApplyUpdateV1Outcome(room, frame, "page")
 	var refused *RefusedUpdateError
 	if !errors.As(err, &refused) || !errors.Is(err, ErrApplyRepair) || !errors.Is(err, errRepairFailed) {
 		t.Fatalf("the apply returned %v, want a RefusedUpdateError wrapping ErrApplyRepair and the repair's error", err)
+	}
+	if out.Drained || out.Rewritten || out.Integrated != nil {
+		t.Fatalf("the refused apply reports %+v, want nothing drained, rewritten or integrated", out)
 	}
 	if !bytes.Equal(before, EncodeStateAsUpdateV1(room, nil)) {
 		t.Fatal("the refused apply changed the document")
@@ -373,6 +376,53 @@ func TestUnit_ApplyRepair_AnErrorRefusesAJudgedApplyWithItsWritesAndItsDrain(t *
 		t.Fatalf("the frame's drain landed %q, want %q", got, "ab")
 	}
 	requireRepaired(t, "the room", room, nested)
+}
+
+// A repair's error on a judged apply whose drain landed a subdocument an
+// unjudged apply parked takes the subdocument back with the rest: none is
+// registered or reported, and the parked holder carries it attached to
+// nothing, so the drain that lands it later attaches it once.
+func TestUnit_ApplyRepair_AnErrorTakesBackASubdocumentItsDrainAttached(t *testing.T) {
+	w := New(WithClientID(10), WithGC(false))
+	wa, wm := w.GetArray("a"), w.GetMap("m")
+	w.Transact(func(tx *Transaction) { wa.Push(tx, []any{"a", "b"}) })
+	w.Transact(func(tx *Transaction) { wm.Set(tx, "doc", "old") })
+	whole := EncodeStateAsUpdateV1(w, nil)
+	trusted := seeded(t, 20, whole)
+	sv := trusted.StateVector()
+	tm := trusted.GetMap("m")
+	trusted.Transact(func(tx *Transaction) { tm.Set(tx, "doc", New(WithGUID("child"), WithAutoLoad(true))) })
+	holder := EncodeStateAsUpdateV1(trusted, sv)
+
+	d := trustedDrainDoc(false)
+	dm := d.GetMap("m")
+	judgedApply(t, d, holder, "trusted")
+	parked, child := parkedSubdoc(t, d, ID{Client: 20, Clock: 0})
+	events := watchSubdocs(d)
+	d.SetApplyRepair(func(*Transaction, *ApplyView) error { return errRepairFailed })
+	if err := ApplyUpdateV1(d, whole, "page"); !errors.Is(err, ErrApplyRepair) {
+		t.Fatalf("the apply returned %v, want the repair's error", err)
+	}
+	if subs := d.GetSubdocs(); len(subs) != 0 || len(events.added)+len(events.removed)+len(events.loaded) != 0 {
+		t.Fatalf("%d subdocuments registered and events %+v, want none", len(subs), events)
+	}
+	if again, carried := parkedSubdoc(t, d, ID{Client: 20, Clock: 0}); again != parked || carried != child {
+		t.Fatal("the parked holder does not carry the subdocument it parked with")
+	}
+	if child.item != nil || child.parent != nil || child.detached {
+		t.Fatalf("the parked subdocument is linked: item %v, parent %v, detached %v", child.item != nil, child.parent != nil, child.detached)
+	}
+	requireDrainLinksSound(t, d)
+
+	d.SetApplyRepair(nil)
+	judgedApply(t, d, whole, "page")
+	if v, _ := dm.Get("doc"); v != child {
+		t.Fatalf("after the retry the key reads %v, want the parked subdocument", v)
+	}
+	if subs := d.GetSubdocs(); len(subs) != 1 || subs[0] != child || child.item != parked || child.parent != d || len(events.added) != 1 {
+		t.Fatal("after the retry the parked subdocument is not the one registered and attached once")
+	}
+	requireDrainLinksSound(t, d)
 }
 
 // On an unbounded apply, which has no journal to take the update back with,
@@ -402,13 +452,15 @@ func TestUnit_ApplyRepair_AnErrorOnAnUnboundedApplyTakesBackOnlyTheRepairsWrites
 			if names, _ := listItemShape(t, room); !reflect.DeepEqual(names, []string{"bulletList"}) {
 				t.Fatalf("the room holds %v, want the deletion without the repair's paragraph", names)
 			}
-			if observed == nil || !bytes.Equal(landed, observed) {
-				t.Fatal("what the apply left is not the commit's update")
-			}
-			replica := docOf(t, base)
-			judgedApply(t, replica, observed, nil)
-			if names, _ := listItemShape(t, replica); !reflect.DeepEqual(names, []string{"bulletList"}) {
-				t.Fatalf("the commit carries %v, want the deletion alone", names)
+			for label, update := range map[string][]byte{"the commit's update": observed, "what the apply left": landed} {
+				if update == nil {
+					t.Fatalf("%s is empty", label)
+				}
+				replica := docOf(t, base)
+				judgedApply(t, replica, update, nil)
+				if names, _ := listItemShape(t, replica); !reflect.DeepEqual(names, []string{"bulletList"}) {
+					t.Fatalf("%s carries %v, want the deletion alone", label, names)
+				}
 			}
 		})
 	}

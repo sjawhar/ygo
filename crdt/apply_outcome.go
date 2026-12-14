@@ -38,7 +38,17 @@ type ApplyOutcome struct {
 	// ordinary structs and deletions it parked included, guarded structs
 	// excluded; nil otherwise.
 	Landed []byte
+	// Rewritten is whether the update stood with a commit other than the
+	// update alone makes: the document's apply repair (WithApplyRepair)
+	// wrote in the commit, or its delete filter (WithDeleteFilter) dropped
+	// part of the update's delete set. Integrated then holds the repair's
+	// writes and leaves out the dropped deletions, so it differs from what
+	// the update's sender holds. It is false for an apply that returned an
+	// error other than one wrapping ErrApplyCheckDrain.
 	Rewritten bool
+	// dropped is the clocks the delete filter dropped, which the apply
+	// neither applied nor parked (Parked).
+	dropped DeleteSet
 }
 
 // ApplyUpdateV1Outcome is ApplyUpdateV1Held that also reports what the
@@ -56,8 +66,15 @@ func ApplyUpdateV1Outcome(doc *Doc, update []byte, origin any) (out ApplyOutcome
 		txn.outcome = &out
 		err = applyV1Txn(txn, update)
 		if err == nil || errors.Is(err, ErrApplyCheckDrain) {
-			out.Parked = updatePastStore(txn.doc.store, update)
+			out.Parked = updatePastStore(txn.doc.store, update, out.dropped)
+		} else {
+			out.Rewritten = false
+			if txn.boundedApply != nil && txn.boundedApply.rolledBack {
+				// A repair's error takes back a drain that landed.
+				out.Drained = false
+			}
 		}
+		out.dropped = DeleteSet{}
 		if err != nil {
 			// Encoded at commit, after the GC, as OnUpdate's update is.
 			failed = new([]byte)
@@ -108,10 +125,11 @@ func drainIntegrated(store *StructStore, items []*Item, done []bool) bool {
 // dependencies are there, so every struct the store lacks of a client, and
 // every deletion of a clock the store lacks, lies past the store's next clock
 // for that client; what lies past it the apply parked, merged into the queue,
-// or saw discarded. The structs are scanned without decoding their content.
-// An update that does not scan reaches past nothing. The caller holds the
-// document lock.
-func updatePastStore(store *StructStore, update []byte) bool {
+// or saw discarded. A deletion past it that the delete filter dropped
+// (dropped) is not one: the apply neither applied nor parked it. The structs
+// are scanned without decoding their content. An update that does not scan
+// reaches past nothing. The caller holds the document lock.
+func updatePastStore(store *StructStore, update []byte, dropped DeleteSet) bool {
 	s := newPendingScanner(update, false)
 	groups := s.uint()
 	for i := uint64(0); i < groups && s.err == nil; i++ {
@@ -142,7 +160,7 @@ func updatePastStore(store *StructStore, update []byte) bool {
 			if s.err != nil || err != nil {
 				return false
 			}
-			if length > 0 && end > next {
+			if length > 0 && end > next && !dropped.covers(c, max(clock, next), end) {
 				return true
 			}
 		}

@@ -96,7 +96,8 @@ func TestUnit_DeleteFilter_SeesTheUpdatesDecodedDeleteSet(t *testing.T) {
 // A range the filter drops is neither applied nor parked, and is in neither
 // the commit's update nor what the apply check, the commit note and the
 // outcome report; the ranges it keeps apply. ApplyView.DeleteSet is what the
-// apply deleted.
+// apply deleted. An apply the check refuses after a drop is not reported
+// rewritten.
 func TestUnit_DeleteFilter_ADroppedRangeIsNeitherAppliedNorParked(t *testing.T) {
 	base, deletion := filterFixture(t)
 	room := New(WithGC(false), WithDeleteFilter(dropClients(1, 3)))
@@ -131,6 +132,15 @@ func TestUnit_DeleteFilter_ADroppedRangeIsNeitherAppliedNorParked(t *testing.T) 
 	judgedApply(t, replica, observed, nil)
 	if got := texts(replica); got != [2]string{"abc", "xz"} || replica.PendingStats().DeleteRanges != 0 {
 		t.Fatalf("the commit's update leaves a replica reading %v with %d parked ranges", got, replica.PendingStats().DeleteRanges)
+	}
+
+	refusing := New(WithGC(false), WithDeleteFilter(dropClients(1, 3)))
+	judgedApply(t, refusing, base, "load")
+	refusing.SetApplyCheck(refuseEverything)
+	out, err = ApplyUpdateV1Outcome(refusing, deletion, "page")
+	requireCheckRefused(t, err, errCheckRefused)
+	if out.Rewritten {
+		t.Fatalf("a refused apply reports %+v", out)
 	}
 }
 
@@ -207,6 +217,7 @@ func TestUnit_DeleteFilter_ADroppedSubtreeKeepsTheItemWhole(t *testing.T) {
 		_, text = v.TypeByID(ID{Client: 1, Clock: 4})
 		return IntersectIDSets(deletes, v.SubtreeIDs(typ))
 	}))
+	room.GetXmlFragment(repairRoot)
 	judgedApply(t, room, base, "load")
 	out, err := ApplyUpdateV1Outcome(room, deletion, "page")
 	if err != nil {

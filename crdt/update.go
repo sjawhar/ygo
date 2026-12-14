@@ -814,6 +814,11 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 		if !txn.apply.noPendingRetry && (retErr == nil || txn.applyJournal() == nil) {
 			retErr = drainAfterApply(txn, retErr)
 		}
+		// The repair writes last, while the journal can still take the
+		// whole apply back for its error (runApplyRepair).
+		if retErr == nil {
+			retErr = runApplyRepair(txn)
+		}
 		retErr = endRemoteApply(txn, retErr)
 	}()
 	txn.selectJudgedOrigin()
@@ -890,6 +895,11 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	// them and before one of them deletes or splits anything
 	// (countDecodedRanges).
 	countDecodedRanges(txn, dsRanges)
+	if txn.doc.deleteFilter != nil && len(ds.clients) > 0 {
+		if ds, err = filterDeletes(txn, ds); err != nil {
+			return err
+		}
+	}
 	if err := applyDecodedDeleteSet(txn, ds, dsErr); err != nil {
 		return err
 	}

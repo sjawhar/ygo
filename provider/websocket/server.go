@@ -1209,6 +1209,22 @@ type Server struct {
 	// parked content included, so the other peers park it as the room does.
 	RelayIntegratedOnly bool
 
+	// RelayRewrittenApplies, when true, relays a peer's update whose apply
+	// the room's document rewrote - its apply repair wrote in the commit, or
+	// its delete filter dropped part of the update's delete set
+	// (crdt.ApplyOutcome.Rewritten; crdt.WithApplyRepair,
+	// crdt.WithDeleteFilter) - as the commit's own update
+	// (crdt.ApplyOutcome.Integrated), to every peer of the room, the sender
+	// included, with RelayIntegratedOnly or without it. The sender lacks
+	// what the repair wrote, and the other peers must not receive the
+	// deletions the filter dropped, which the sync message the peer sent
+	// still carries; a commit that changed nothing, as when the filter
+	// dropped every deletion of an update that carried nothing else, is
+	// relayed to nobody. An update the document did not rewrite is relayed
+	// as without the option, and so is one whose apply failed. It applies to
+	// the SyncStep2 and Update frames peers send, not to updates the cluster
+	// relay delivers or Apply's. It is off by default, and a server without
+	// it applies peers' updates as before.
 	RelayRewrittenApplies bool
 
 	// AnswerParkedNotApplied, when true, answers SyncStatus(0) for a peer's

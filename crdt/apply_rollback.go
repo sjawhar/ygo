@@ -631,7 +631,12 @@ func drainParked(txn *Transaction, drain func()) {
 			return
 		}
 		if r == nil {
-			j.parkedAs = nil
+			// A repair's error refuses the whole apply after its drain
+			// (runApplyRepair), and the rollback gives back each parked
+			// item the drain changed from this record.
+			if txn.doc.applyRepair == nil {
+				j.parkedAs = nil
+			}
 			return
 		}
 		j.rollBackTo(txn, &point)
@@ -932,6 +937,12 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 	}
 	for item, before := range j.parkedAs {
 		*item = before
+		// A parked holder the drain landed is parked again, its
+		// subdocument attached to nothing, as a drain taken back leaves it
+		// (drainParked); a speculation never attached it.
+		if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil && j.speculation == nil {
+			cd.Doc.unlinkSubdoc(item)
+		}
 	}
 	if j.pending != nil {
 		// What the apply appended past the length kept is dropped, and its

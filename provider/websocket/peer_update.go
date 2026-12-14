@@ -101,10 +101,11 @@ func (c *PeerClose) Error() string {
 // applyPeerUpdate applies a read-write peer's update to the room, through
 // Server.OnPeerUpdate when one is set. It reports whether the room applied
 // the update, what the apply did with it (applyToRoom: whether the room
-// already held all of it, and under Server.RelayIntegratedOnly or
-// Server.AnswerParkedNotApplied what it integrated and whether part of it
-// parked), and, when the peer is to be closed, the close's sendable code and
-// reason (see PeerUpdateHook). A hook that panics is recovered and logged; the
+// already held all of it, and under Server.RelayIntegratedOnly,
+// Server.AnswerParkedNotApplied or Server.RelayRewrittenApplies what it
+// integrated, whether part of it parked and whether the room's document
+// rewrote it), and, when the peer is to be closed, the close's sendable code
+// and reason (see PeerUpdateHook). A hook that panics is recovered and logged; the
 // update stands applied only if the hook's apply applied it. An update whose
 // drain the document's apply check refused stood, and is reported applied
 // (updateStood).

@@ -963,6 +963,11 @@ type Doc struct {
 	// splitWorkReport is the callback of SetSplitWorkReport, nil for none.
 	splitWorkReport func(checks int)
 
+	// applyRepair is the repair of WithApplyRepair and deleteFilter the
+	// filter of WithDeleteFilter, each nil for none.
+	applyRepair  func(txn *Transaction, view *ApplyView) error
+	deleteFilter func(origin any, view *ApplyView, deletes *IDSet) *IDSet
+
 	store *StructStore
 	share map[string]sharedType // named root types
 
