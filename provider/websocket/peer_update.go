@@ -20,6 +20,10 @@ type PeerUpdateInfo struct {
 	// Update is the update's V1 bytes, the content of the sync message.
 	// The hook must not modify or retain it.
 	Update []byte
+	// MessageType is the sync message the update came in: ygsync.MsgSyncStep2,
+	// which a provider sends in answer to the room's SyncStep1 as it
+	// connects, or ygsync.MsgUpdate, which carries an edit as it is made.
+	MessageType int
 	// Origin is the transaction origin apply applies the update with, which
 	// the document's OnUpdate observers receive.
 	Origin any

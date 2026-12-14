@@ -562,8 +562,8 @@ func TestUnit_OnGuardedCommit_FiresOnlyForLandingCommitsAndUnsubscribes(t *testi
 	if len(origins) != 1 {
 		t.Fatalf("called %d times for origins %v, want once, for the landing", len(origins), origins)
 	}
-	if _, ok := origins[0].(*GuardedLanding); !ok {
-		t.Fatalf("called for origin %T, want the landing", origins[0])
+	if l, ok := origins[0].(*GuardedLanding); !ok || l.Rewritten {
+		t.Fatalf("called for origin %#v, want the landing, which no repair rewrote", origins[0])
 	}
 	if len(landed) != 1 || &updates[0][0] != &landed[0][0] {
 		t.Fatal("the update is not the one the landing's OnUpdate observers were handed")

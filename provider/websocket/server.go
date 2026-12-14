@@ -1237,6 +1237,36 @@ type Server struct {
 	// a server without it applies and relays peers' updates as before.
 	RelayRewrittenApplies bool
 
+	// RelayRewrittenOnceStored, when true together with RelayIntegratedOnly,
+	// RelayRewrittenApplies and AnswerOnceStored on a server with
+	// persistence, holds the relay of each commit the room's document
+	// rewrote until the room's persistence reports that commit stored: a
+	// peer's SyncStep2 or Update whose apply the repair or the delete filter
+	// rewrote (crdt.ApplyOutcome.Rewritten), and a guarded landing the
+	// repair wrote in (crdt.GuardedLanding.Rewritten). Once the store is
+	// reported the commit goes to every peer of the room, the frame's sender
+	// included, which is sent it before its answer to the frame and before
+	// a close ClosePeer queued after the frame. A commit whose store failed,
+	// or which a PersistenceAdapterStored adapter says it did not store,
+	// goes to no peer, and the room's answers are 0 from then on, as
+	// AnswerOnceStored says. So no peer is sent a repair no store holds.
+	//
+	// Only those relays wait. A later frame of the room, of the same peer or
+	// another, is relayed as soon as the room applies it, while an earlier
+	// rewritten commit still waits: a peer sent the later commit first keeps
+	// what of it builds on the waiting one in its pending queue, as for any
+	// update that arrives out of order, and lands it when that commit
+	// arrives. Holding every relay behind the store would add the store's
+	// time to every edit of the room while a repair waits, and a failed
+	// store would stop the room's relays. After a failed store a peer keeps
+	// pending what builds on the commit it was never sent until it syncs
+	// with the room again.
+	//
+	// It does not apply to Apply's writes or to an update the cluster relay
+	// delivers. It is off by default, and a server without it, or without
+	// one of the options it needs, relays as before.
+	RelayRewrittenOnceStored bool
+
 	// AnswerParkedNotApplied, when true, answers SyncStatus(0) for a peer's
 	// update the room applied but left part of parked: a struct of the update,
 	// or a clock it deletes, that waits in the room's pending queue for a

@@ -221,3 +221,7 @@ func (v *ApplyView) SubtreeIDs(t SharedType) *IDSet {
 	}
 	return out
 }
+
+func (v *ApplyView) DeletedChildren(t SharedType) []ID {
+	return nil
+}

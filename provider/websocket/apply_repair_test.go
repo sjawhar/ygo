@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	gws "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
 	ygws "github.com/reearth/ygo/provider/websocket"
 	ygsync "github.com/reearth/ygo/sync"
 )
@@ -333,4 +336,314 @@ func TestInteg_Apply_TheServersOwnWriteCommitsItsRepair(t *testing.T) {
 	names, ids := repairShape(t, watcherDoc)
 	require.Equal(t, []string{"paragraph", "bulletList"}, names)
 	require.Equal(t, nested, ids[1], "the nested list keeps its item ID")
+}
+
+// onceStoredServer starts a server whose stores wait for gate, under
+// RelayIntegratedOnly, RelayRewrittenApplies, AnswerOnceStored and
+// RelayRewrittenOnceStored, and whose rooms' documents configure sets up as
+// they load. adjust, when not nil, changes the server's options after.
+func onceStoredServer(t *testing.T, adapter ygws.PersistenceAdapter, gate *gatedStore, configure func(*crdt.Doc), adjust func(*ygws.Server)) (*ygws.Server, *httptest.Server) {
+	t.Helper()
+	return storeServer(t, adapter, gate, func(s *ygws.Server) {
+		s.RelayIntegratedOnly, s.RelayRewrittenApplies = true, true
+		s.AnswerOnceStored, s.RelayRewrittenOnceStored = true, true
+		s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
+			configure(d)
+			return nil
+		}
+		if adjust != nil {
+			adjust(s)
+		}
+	})
+}
+
+// storedPeers is twoPeers on a server whose stores wait for gate: the
+// store of base's commit is released as stored.
+func storedPeers(t *testing.T, ts *httptest.Server, gate *gatedStore, base []byte) (sender, watcher *gws.Conn, senderDoc, watcherDoc *crdt.Doc) {
+	t.Helper()
+	senderDoc, watcherDoc = crdt.New(crdt.WithClientID(2)), crdt.New(crdt.WithClientID(3))
+	sender = hpDial(t, ts, "room", false, senderDoc)
+	watcher = hpDial(t, ts, "room", false, watcherDoc)
+	require.NoError(t, crdt.ApplyUpdateV1(senderDoc, base, nil))
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(base))
+	gate.waitStore(t)
+	gate.release <- storeVerdict{stored: true}
+	require.Equal(t, []uint64{1}, statusesFor(t, sender, 1))
+	require.NotEmpty(t, relayWithin(t, watcher, watcherDoc, 5*time.Second))
+	return sender, watcher, senderDoc, watcherDoc
+}
+
+// sentEvents reads conn's frames until n SyncStatus frames have arrived or
+// the connection closes. It returns, in the order they arrived, each sync
+// Update frame as "update" and each SyncStatus as "status:<flag>", the
+// updates, and the close's code, 0 when the connection stayed open.
+func sentEvents(t *testing.T, conn *gws.Conn, n int) (events []string, updates [][]byte, closeCode int) {
+	t.Helper()
+	for statuses := 0; statuses < n; {
+		tag, body, err := hpRead(conn, "room", 5*time.Second)
+		if err != nil {
+			var closed *gws.CloseError
+			require.ErrorAs(t, err, &closed, "the connection ends with a close frame")
+			return events, updates, closed.Code
+		}
+		switch tag {
+		case tagSyncStatus:
+			flag, err := encoding.NewDecoder(body).ReadVarUint()
+			require.NoError(t, err)
+			events = append(events, "status:"+strconv.FormatUint(flag, 10))
+			statuses++
+		case tagSync:
+			kind, update, err := ygsync.ReadSyncMessage(body)
+			require.NoError(t, err)
+			if kind == ygsync.MsgUpdate {
+				events, updates = append(events, "update"), append(updates, update)
+			}
+		}
+	}
+	return events, updates, 0
+}
+
+func repairOnLoad(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) }
+
+// Under RelayRewrittenOnceStored a frame the room's repair wrote in is
+// relayed once the room's persistence reports its commit stored, to every
+// peer, the sender included, which is sent the commit before its answer.
+// Until then no peer is sent any of it.
+func TestInteg_RelayRewrittenOnceStored_ARepairedFrameIsRelayedOnceStored(t *testing.T) {
+	gate := newGatedStore()
+	srv, ts := onceStoredServer(t, storedGate{gate}, gate, repairOnLoad, nil)
+	sender, watcher, senderDoc, watcherDoc := storedPeers(t, ts, gate, repairBase())
+	_, ids := repairShape(t, watcherDoc)
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+	gate.waitStore(t)
+	require.Empty(t, relayWithin(t, watcher, watcherDoc, 300*time.Millisecond), "no peer is sent the commit before its store is reported")
+	sent, statuses := updatesUntilPong(t, sender, "room")
+	require.Empty(t, sent, "nor is the sender")
+	require.Empty(t, statuses)
+
+	gate.release <- storeVerdict{stored: true}
+	events, updates, _ := sentEvents(t, sender, 1)
+	require.Equal(t, []string{"update", "status:1"}, events, "the sender is sent the commit, then its answer")
+	require.NoError(t, crdt.ApplyUpdateV1(senderDoc, updates[0], nil))
+	require.NotEmpty(t, relayWithin(t, watcher, watcherDoc, 5*time.Second))
+	for name, doc := range map[string]*crdt.Doc{"sender": senderDoc, "watcher": watcherDoc, "room": srv.GetDoc("room")} {
+		names, got := repairShape(t, doc)
+		require.Equal(t, []string{"paragraph", "bulletList"}, names, name)
+		require.Equal(t, ids[1], got[1], "%s: the nested list keeps its item ID", name)
+	}
+}
+
+// Under RelayRewrittenOnceStored a frame the room's repair wrote in whose
+// commit was not stored - the adapter's call failed, or it says it did not
+// store it - is relayed to no peer, and its sender is answered 0, while the
+// room holds the repair.
+func TestInteg_RelayRewrittenOnceStored_ACommitNotStoredIsRelayedToNoPeer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		adapter func(*gatedStore) ygws.PersistenceAdapter
+		verdict storeVerdict
+	}{
+		"the store fails": {
+			adapter: func(g *gatedStore) ygws.PersistenceAdapter { return g },
+			verdict: storeVerdict{err: errors.New("disk full")},
+		},
+		"the adapter says it did not store it": {
+			adapter: func(g *gatedStore) ygws.PersistenceAdapter { return storedGate{g} },
+			verdict: storeVerdict{stored: false},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate := newGatedStore()
+			srv, ts := onceStoredServer(t, tc.adapter(gate), gate, repairOnLoad, nil)
+			sender, watcher, senderDoc, watcherDoc := storedPeers(t, ts, gate, repairBase())
+			_, before := repairShape(t, watcherDoc)
+
+			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+			gate.waitStore(t)
+			gate.release <- tc.verdict
+			events, _, _ := sentEvents(t, sender, 1)
+			require.Equal(t, []string{"status:0"}, events, "the sender is answered 0 and sent no commit")
+			require.Empty(t, relayWithin(t, watcher, watcherDoc, 300*time.Millisecond), "no peer is sent the commit")
+			_, after := repairShape(t, watcherDoc)
+			require.Equal(t, before, after, "the watcher holds the list item as before the frame")
+			names, _ := repairShape(t, srv.GetDoc("room"))
+			require.Equal(t, []string{"paragraph", "bulletList"}, names, "the room holds the repair")
+		})
+	}
+}
+
+// Under RelayRewrittenOnceStored only a rewritten commit waits for its
+// store: a later frame of the same sender, which the room did not rewrite,
+// is relayed as soon as the room applies it, ahead of the commit that
+// waits, and the sender's answers keep the order of its frames.
+func TestInteg_RelayRewrittenOnceStored_ALaterFrameIsRelayedWhileACommitWaits(t *testing.T) {
+	gate := newGatedStore()
+	srv, ts := onceStoredServer(t, storedGate{gate}, gate, repairOnLoad, nil)
+	sender, watcher, senderDoc, watcherDoc := storedPeers(t, ts, gate, repairBase())
+	_, before := repairShape(t, watcherDoc)
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+	gate.waitStore(t)
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(textUpdate(senderDoc, "x")))
+	require.NotEmpty(t, relayWithin(t, watcher, watcherDoc, 5*time.Second), "the later frame is relayed while the first waits")
+	_, waiting := repairShape(t, watcherDoc)
+	require.Equal(t, "x", watcherDoc.GetText("t").ToString())
+	require.Equal(t, before, waiting, "the watcher has none of the commit that waits")
+
+	gate.release <- storeVerdict{stored: true}
+	events, _, _ := sentEvents(t, sender, 1)
+	require.Equal(t, []string{"update", "status:1"}, events, "the waiting commit, then the first frame's answer")
+	gate.waitStore(t)
+	gate.release <- storeVerdict{stored: true}
+	events, _, _ = sentEvents(t, sender, 1)
+	require.Equal(t, []string{"status:1"}, events, "then the later frame's answer")
+	require.NotEmpty(t, relayWithin(t, watcher, watcherDoc, 5*time.Second))
+	room := srv.GetDoc("room")
+	watcherNames, watcherIDs := repairShape(t, watcherDoc)
+	roomNames, roomIDs := repairShape(t, room)
+	require.Equal(t, roomNames, watcherNames)
+	require.Equal(t, roomIDs, watcherIDs)
+	require.Equal(t, room.GetText("t").ToString(), watcherDoc.GetText("t").ToString())
+}
+
+// Without RelayRewrittenOnceStored, or without AnswerOnceStored, which it
+// needs, a frame the room's repair wrote in is relayed to every peer as soon
+// as the room applies it, before its store is reported, as under
+// RelayRewrittenApplies alone.
+func TestInteg_RelayRewrittenOnceStored_OffRelaysAtOnce(t *testing.T) {
+	for name, adjust := range map[string]func(*ygws.Server){
+		"off":                      func(s *ygws.Server) { s.RelayRewrittenOnceStored = false },
+		"without AnswerOnceStored": func(s *ygws.Server) { s.AnswerOnceStored = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate := newGatedStore()
+			_, ts := onceStoredServer(t, storedGate{gate}, gate, repairOnLoad, adjust)
+			sender, watcher, senderDoc, watcherDoc := storedPeers(t, ts, gate, repairBase())
+			_, before := repairShape(t, watcherDoc)
+
+			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+			gate.waitStore(t)
+			require.NotEmpty(t, relayWithin(t, watcher, watcherDoc, 5*time.Second), "the commit is relayed before its store")
+			names, ids := repairShape(t, watcherDoc)
+			require.Equal(t, []string{"paragraph", "bulletList"}, names)
+			require.NotEqual(t, before[0], ids[0], "the watcher holds the repair's paragraph")
+			sent, _ := updatesUntilPong(t, sender, "room")
+			require.Len(t, sent, 1, "the sender is sent the commit too")
+			gate.release <- storeVerdict{stored: true}
+		})
+	}
+}
+
+// Under RelayRewrittenOnceStored the sender of a frame the room's repair
+// wrote in is sent the commit, then its answer, then the close of a
+// ClosePeer called while the commit's store ran.
+func TestInteg_RelayRewrittenOnceStored_TheCommitThenTheAnswerThenAClosePeer(t *testing.T) {
+	gate := newGatedStore()
+	origins := make(chan any, 2)
+	srv, ts := onceStoredServer(t, storedGate{gate}, gate, repairOnLoad, func(s *ygws.Server) {
+		s.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
+			origins <- info.Origin
+			return apply()
+		}
+	})
+	sender, _, senderDoc, _ := storedPeers(t, ts, gate, repairBase())
+	<-origins
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(deleteLeadingParagraph(senderDoc)))
+	gate.waitStore(t)
+	require.True(t, srv.ClosePeer(<-origins, 4503, "busy"))
+	gate.release <- storeVerdict{stored: true}
+	events, _, code := sentEvents(t, sender, 2)
+	require.Equal(t, []string{"update", "status:1"}, events)
+	require.Equal(t, 4503, code)
+}
+
+// markLandings is a repair that records in map "m", once, that a guarded
+// landing landed.
+func markLandings(txn *crdt.Transaction, v *crdt.ApplyView) error {
+	if _, ok := txn.Origin.(*crdt.GuardedLanding); !ok {
+		return nil
+	}
+	m := txn.GetMap("m")
+	if _, ok := v.MapGet(m, "landed"); !ok {
+		m.Set(txn, "landed", true)
+	}
+	return nil
+}
+
+// Under RelayRewrittenOnceStored a guarded landing the room's repair wrote
+// in is relayed to every peer once its commit is stored, and to no peer
+// when it is not, while the predecessor that let it land is relayed at
+// once; a landing the repair left alone is relayed at once, as without the
+// option.
+func TestInteg_RelayRewrittenOnceStored_AGuardedLandingWaitsForItsStore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		repair  bool
+		verdict storeVerdict
+	}{
+		{"repaired and stored", true, storeVerdict{stored: true}},
+		{"repaired and not stored", true, storeVerdict{stored: false}},
+		{"not repaired", false, storeVerdict{stored: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := newGatedStore()
+			srv, ts := onceStoredServer(t, storedGate{gate}, gate, func(d *crdt.Doc) {
+				d.GetMap("m")
+				d.SetGuardedParking(true)
+				d.SetJudgedOrigins(func(any) bool { return true })
+				d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
+				if tc.repair {
+					d.SetApplyRepair(markLandings)
+				}
+			}, nil)
+			w := crdt.New(crdt.WithClientID(10))
+			p := textUpdate(w, "P")
+			sv := w.StateVector()
+			text := w.GetText("t")
+			w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
+			u := crdt.EncodeStateAsUpdateV1(w, sv)
+			senderDoc, watcherDoc := crdt.New(), crdt.New()
+			require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, p, nil))
+			sender := hpDial(t, ts, "room", false, senderDoc)
+			watcher := hpDial(t, ts, "room", false, watcherDoc)
+			landed := func(d *crdt.Doc) bool {
+				_, ok := d.GetMap("m").Get("landed")
+				return ok
+			}
+
+			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(u))
+			require.Equal(t, []uint64{1}, statusesFor(t, sender, 1), "a guarded struct commits nothing to store")
+			require.Equal(t, 1, srv.GetDoc("room").PendingStats().Guarded)
+			hpSend(t, watcher, "room", tagSync, ygsync.EncodeUpdate(p))
+			gate.waitStore(t)
+			require.NotEmpty(t, relayWithin(t, sender, senderDoc, 5*time.Second), "the predecessor is relayed at once")
+			if !tc.repair {
+				require.Equal(t, "PU", senderDoc.GetText("t").ToString(), "a landing the repair left alone is relayed at once")
+				gate.release <- storeVerdict{stored: true}
+				return
+			}
+			require.Equal(t, "P", senderDoc.GetText("t").ToString(), "the landing waits")
+			gate.release <- storeVerdict{stored: true}
+			gate.waitStore(t)
+			require.Empty(t, relayWithin(t, sender, senderDoc, 300*time.Millisecond), "the landing waits for its own store")
+
+			gate.release <- tc.verdict
+			events, updates, _ := sentEvents(t, watcher, 1)
+			if !tc.verdict.stored {
+				require.Equal(t, []string{"status:0"}, events, "the landing is relayed to no peer")
+				require.Empty(t, relayWithin(t, sender, senderDoc, 300*time.Millisecond))
+				require.True(t, landed(srv.GetDoc("room")), "the room holds the repair")
+				require.False(t, landed(senderDoc))
+				return
+			}
+			require.Equal(t, []string{"update", "status:1"}, events, "the landing, then the predecessor's answer")
+			require.NoError(t, crdt.ApplyUpdateV1(watcherDoc, updates[0], nil))
+			require.NotEmpty(t, relayWithin(t, sender, senderDoc, 5*time.Second))
+			for name, doc := range map[string]*crdt.Doc{"sender": senderDoc, "watcher": watcherDoc} {
+				require.Equal(t, "PU", doc.GetText("t").ToString(), name)
+				require.True(t, landed(doc), "%s holds the repair", name)
+			}
+		})
+	}
 }

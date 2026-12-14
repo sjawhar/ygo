@@ -18,7 +18,14 @@ type GuardedLanding struct {
 	// after-transaction observers run. It is nil when nothing commits.
 	// Observers must treat it as read-only. The library does not mutate it
 	// after publication and reuses the commit's OnUpdate bytes when present.
-	Update       []byte
+	Update []byte
+	// Rewritten is whether the document's apply repair (WithApplyRepair)
+	// wrote in the landing's transaction, so that its commit carries writes
+	// no peer sent. It is set before the landing's observers run. A write
+	// the refusal of the landing's drain took back still counts, so a
+	// landing can be Rewritten with none of the repair's writes left in its
+	// commit.
+	Rewritten    bool
 	parents      map[ID]ID
 	source       *guardedQueue
 	refusedRoots []ID

@@ -240,7 +240,7 @@ func TestUnit_ApplyRepair_TheRepairCommitsWithTheApply(t *testing.T) {
 
 // A guarded landing that lands a list item with no leading paragraph is
 // repaired in the landing's own commit, which OnGuardedCommit and the update
-// log are handed.
+// log are handed, and the landing reports it (GuardedLanding.Rewritten).
 func TestUnit_ApplyRepair_AGuardedLandingCommitsItsRepair(t *testing.T) {
 	w := New(WithClientID(10), WithGC(false))
 	frag := w.GetXmlFragment(repairRoot)
@@ -265,7 +265,8 @@ func TestUnit_ApplyRepair_AGuardedLandingCommitsItsRepair(t *testing.T) {
 		t.Fatalf("the page's list item is not guarded: %+v", s)
 	}
 	var landed []byte
-	room.OnGuardedCommit(func(update []byte, _ any) { landed = update })
+	var landing *GuardedLanding
+	room.OnGuardedCommit(func(update []byte, origin any) { landed, landing = update, origin.(*GuardedLanding) })
 	log := room.OpenUpdateLog()
 	defer log.Close()
 
@@ -274,6 +275,9 @@ func TestUnit_ApplyRepair_AGuardedLandingCommitsItsRepair(t *testing.T) {
 		t.Fatalf("the repair ran %d times, want once for the supply and once for the landing", calls)
 	}
 	requireRepaired(t, "the room", room, nested)
+	if landing == nil || !landing.Rewritten {
+		t.Fatalf("the landing %+v does not report the repair's write", landing)
+	}
 	_, rows := log.Drain()
 	if len(rows) != 2 {
 		t.Fatalf("the log holds %d rows, want the supply's and the landing's", len(rows))

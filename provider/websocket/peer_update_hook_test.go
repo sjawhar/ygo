@@ -165,6 +165,34 @@ func TestInteg_OnPeerUpdate_ApplyRunsOnce(t *testing.T) {
 	assert.Contains(t, tagsUntilPong(t, watcher, "room"), tagSync)
 }
 
+// The hook is told the sync message each update came in, a SyncStep2 or an
+// Update, under Sync (tag 0) as under SyncReply (tag 4).
+func TestInteg_OnPeerUpdate_SeesTheFramesMessageType(t *testing.T) {
+	types := make(chan int, 4)
+	_, ts := hocuspocusServer(t, func(srv *ygws.Server) {
+		srv.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
+			types <- info.MessageType
+			return apply()
+		}
+	})
+	editorDoc := crdt.New(crdt.WithClientID(7))
+	editor := hpDial(t, ts, "room", false, editorDoc)
+	step2 := func(update []byte) []byte {
+		return encoding.EncodeBytes(func(enc *encoding.Encoder) {
+			enc.WriteVarUint(ygsync.MsgSyncStep2)
+			enc.WriteVarBytes(update)
+		})
+	}
+
+	hpSend(t, editor, "room", tagSync, step2(textUpdate(editorDoc, "a")))
+	hpSend(t, editor, "room", tagSync, ygsync.EncodeUpdate(textUpdate(editorDoc, "b")))
+	hpSend(t, editor, "room", tagSyncReply, step2(textUpdate(editorDoc, "c")))
+	hpSend(t, editor, "room", tagSyncReply, ygsync.EncodeUpdate(textUpdate(editorDoc, "d")))
+	require.Equal(t, []uint64{1, 1, 1, 1}, statusesFor(t, editor, 4))
+	assert.Equal(t, []int{ygsync.MsgSyncStep2, ygsync.MsgUpdate, ygsync.MsgSyncStep2, ygsync.MsgUpdate},
+		[]int{<-types, <-types, <-types, <-types})
+}
+
 // A hook that refuses with a *PeerClose closes the peer with its code and
 // reason after the SyncStatus(0).
 func TestInteg_OnPeerUpdate_PeerCloseClosesWithItsCode(t *testing.T) {
