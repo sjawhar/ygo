@@ -439,6 +439,82 @@ func TestUnit_ApplyRepair_AnErrorAfterADrainRestoresAKeyBothSet(t *testing.T) {
 	}
 }
 
+// A repair's error after a drain that changed a text's formatting flags,
+// which the repair changes too, gives the text the flags it had as the apply
+// began, so a plain text does not stay on the formatting path.
+func TestUnit_ApplyRepair_AnErrorAfterADrainRestoresFormattingBothChanged(t *testing.T) {
+	o := New(WithClientID(4), WithGC(false))
+	ot := o.GetText("t")
+	o.Transact(func(tx *Transaction) { ot.Insert(tx, 0, "x", nil) })
+	plain := EncodeStateAsUpdateV1(o, nil)
+	z := seeded(t, 3, plain)
+	zt, zu := z.GetText("t"), z.GetText("u")
+	sv := z.StateVector()
+	z.Transact(func(tx *Transaction) { zu.Insert(tx, 0, "a", nil) })
+	z1 := EncodeStateAsUpdateV1(z, sv)
+	sv = z.StateVector()
+	z.Transact(func(tx *Transaction) { zt.Insert(tx, 0, "b", Attributes{"bold": true}) })
+	z2 := EncodeStateAsUpdateV1(z, sv)
+
+	room := New(WithGC(false))
+	rt := room.GetText("t")
+	judgedApply(t, room, plain, "load")
+	judgedApply(t, room, z2, "load")
+	room.SetApplyCheck(passEverything)
+	room.SetJudgedOrigins(func(o any) bool { return o == "page" })
+	room.SetApplyRepair(func(txn *Transaction, _ *ApplyView) error {
+		rt.Format(txn, 0, 2, Attributes{"italic": true})
+		return errRepairFailed
+	})
+	flags := fmtFlags{rt.hasFormatting, rt.cleanFormatting, rt.fmtGen}
+	before := EncodeStateAsUpdateV1(room, nil)
+	if err := ApplyUpdateV1(room, z1, "page"); !errors.Is(err, ErrApplyRepair) {
+		t.Fatalf("the apply returned %v, want the repair's error", err)
+	}
+	if got := (fmtFlags{rt.hasFormatting, rt.cleanFormatting, rt.fmtGen}); got != flags || !bytes.Equal(before, EncodeStateAsUpdateV1(room, nil)) {
+		t.Fatalf("after the refusal the text's formatting flags are %+v, want %+v, and the document as it was", got, flags)
+	}
+}
+
+// A repair's error on an unbounded apply after it deleted a move whose
+// target has not arrived takes the deletion back with the move's wait for
+// that target, so the move resolves when the target arrives, as on a
+// replica that never saw the repair.
+func TestUnit_ApplyRepair_AnErrorOnAnUnboundedApplyKeepsAMoveItDeletedWaiting(t *testing.T) {
+	base := New(WithClientID(30), WithGC(false))
+	ba := base.GetArray("a")
+	base.Transact(func(tx *Transaction) { ba.Push(tx, []any{"p"}) })
+	ps := EncodeStateAsUpdateV1(base, nil)
+	w := seeded(t, 10, ps)
+	wa := w.GetArray("a")
+	w.Transact(func(tx *Transaction) { wa.Push(tx, []any{"a", "b"}) })
+	whole := EncodeStateAsUpdateV1(w, StateVector{30: 1})
+	m := seeded(t, 20, ps, whole)
+	sv := m.StateVector()
+	ma := m.GetArray("a")
+	m.Transact(func(tx *Transaction) { ma.Move(tx, 1, 0) })
+	move := EncodeStateAsUpdateV1(m, sv)
+
+	room := New(WithGC(false))
+	ra := room.GetArray("a")
+	judgedApply(t, room, ps, "load")
+	judgedApply(t, room, move, "load") // integrated, its target pending
+	room.SetApplyRepair(func(txn *Transaction, _ *ApplyView) error {
+		room.store.Find(ID{Client: 20, Clock: 0}).delete(txn)
+		return errRepairFailed
+	})
+	if err := ApplyUpdateV1(room, outcomeWriter{New(WithClientID(40))}.insert(0, "q"), "catch-up"); !errors.Is(err, ErrApplyRepair) {
+		t.Fatalf("the apply returned %v, want the repair's error", err)
+	}
+	room.SetApplyRepair(nil)
+	judgedApply(t, room, whole, "load")
+	want := applyAll(t, ps, move, whole).GetArray("a").ToSlice()
+	if got := ra.ToSlice(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("once the target arrived the array reads %v, want %v", got, want)
+	}
+	requireDrainLinksSound(t, room)
+}
+
 // A repair's error on the drain a guarded landing runs after it takes back
 // that drain alone, as a drain the apply check refuses: the landing and what
 // it won stand, among them a move whose target it supplied, and the move the

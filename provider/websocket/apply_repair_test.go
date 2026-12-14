@@ -224,15 +224,19 @@ func TestInteg_RelayRewrittenApplies_AnUntouchedFrameRelaysAsWithoutTheOption(t 
 	}
 }
 
-// Without RelayRewrittenApplies, and with it but without RelayIntegratedOnly,
-// a frame the room's repair wrote in is relayed as before, to the other
-// peers only: the sync message the sender sent, which carries what a frame
-// parks for the other peers to park, or under RelayIntegratedOnly the
+// Without RelayRewrittenApplies, and with it but without RelayIntegratedOnly
+// - also when AnswerParkedNotApplied has the room report what the apply
+// rewrote - a frame the room's repair wrote in is relayed as before, to the
+// other peers only: the sync message the sender sent, which carries what a
+// frame parks for the other peers to park, or under RelayIntegratedOnly the
 // room's commit.
 func TestInteg_RelayRewrittenApplies_OffOrWithoutRelayIntegratedOnlyRelaysAsBefore(t *testing.T) {
-	for _, tc := range []struct{ integratedOnly, rewritten bool }{{false, false}, {false, true}, {true, false}} {
-		t.Run(fmt.Sprintf("integrated-only=%t/rewritten=%t", tc.integratedOnly, tc.rewritten), func(t *testing.T) {
+	for _, tc := range []struct{ integratedOnly, rewritten, answerParked bool }{
+		{false, false, false}, {false, true, false}, {false, true, true}, {true, false, false},
+	} {
+		t.Run(fmt.Sprintf("integrated-only=%t/rewritten=%t/answer-parked=%t", tc.integratedOnly, tc.rewritten, tc.answerParked), func(t *testing.T) {
 			srv, ts := rewritingServer(t, tc.integratedOnly, tc.rewritten, func(d *crdt.Doc) { d.SetApplyRepair(repairLeadingParagraph) })
+			srv.AnswerParkedNotApplied = tc.answerParked
 			sender, watcher, senderDoc, watcherDoc := twoPeers(t, ts, repairBase())
 
 			deletion := deleteLeadingParagraph(senderDoc)
