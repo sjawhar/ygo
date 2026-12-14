@@ -3,6 +3,7 @@ package crdt
 import (
 	"errors"
 	"fmt"
+	"maps"
 )
 
 // ErrApplyRepair is why a remote apply failed when the document's apply
@@ -36,17 +37,21 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 // transaction. When a remote apply stood and changed a shared type, the
 // document calls fn once the apply has integrated its update, applied its
 // delete set, passed the apply check (WithApplyCheck) and drained the pending
-// queue, under the write lock and inside the apply's transaction, with that
-// transaction and a view of what the apply left. ApplyView.ChangedTypes
-// names the types the transaction changed, so fn need look only there, and
-// txn.Origin is the apply's origin.
+// queue - in the drain a guarded landing runs after it, before that drain's
+// check, as below - under the write lock and inside the apply's transaction,
+// with that transaction and a view of what the apply left.
+// ApplyView.ChangedTypes names the types the transaction changed, so fn need
+// look only there, and txn.Origin is the apply's origin.
 //
 // fn may write through txn with the ordinary type methods, such as an
 // insert of an element at the start of an element ChangedTypes names, and
 // must not call a method that takes the document's lock. It may not write a
 // subdocument or a move: such a write fails the apply with ErrApplyRepair.
-// Its writes commit with the apply: they are in the commit's update, which
-// the OnUpdate observers, every open UpdateLog, ApplyOutcome.Integrated and
+// The library refuses it with a panic that it recovers once fn returns, so
+// fn must not recover a panic it did not raise: one that swallows that
+// refusal and returns nil commits the write half made. fn's writes commit
+// with the apply: they are in the commit's update, which the OnUpdate
+// observers, every open UpdateLog, ApplyOutcome.Integrated and
 // OnGuardedCommit are handed, the commit note reads them, and the apply's
 // budget and report count them as the apply's. They are written under the
 // document's client ID, so the remote transaction moves the document's own
@@ -64,8 +69,11 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 // error with what it integrated standing, and fn does not run for it. What
 // fn writes does not run it again. A guarded landing whose commit also
 // drains the ordinary pending queue is two applies (SetJudgedOrigins), and
-// fn runs after each that stands, the second as a phase of that drain, so it
-// should leave alone what it has repaired.
+// fn runs after each that stands, so it should leave alone what it has
+// repaired. In the second, the drain, fn runs inside the drain and before
+// the apply check judges it: the check sees fn's writes with what the drain
+// landed (ApplyView.Drained), and they count as the drain's landing and not
+// in the apply's budget.
 //
 // An error from fn fails the apply, wrapped with ErrApplyRepair. An apply
 // that keeps a journal - every remote apply of a bounded document whose
@@ -73,15 +81,20 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 // refused whole, fn's writes and what its drain landed included, as a
 // refusal of the apply check is. On the drain a guarded landing runs after
 // it, the error is taken back as a drain the apply check refuses is, while
-// the landing stands. An unbounded apply cannot take its update back, so its
-// update stands and commits as it would without a repair, only fn's writes
-// are taken back, and the apply still returns the error. A panic in fn is
-// taken back as an error is, and reaches the caller once the transaction
-// has committed, as a panic in the apply check does.
+// the landing stands and no caller receives the error; on a document that
+// discards refused drains (SetDiscardRefusedDrain) the parked content the
+// landing released is discarded with it. An unbounded apply cannot take its
+// update back, so its update stands and commits as it would without a
+// repair, only fn's writes are taken back, and the apply still returns the
+// error. A panic in fn is taken back as an error is, and reaches the caller
+// once the transaction has committed, as a panic in the apply check does.
 //
 // While a repair is set, a journaled apply keeps its record of what its
 // drain changed until the apply ends, so that a repair's error can still
-// take the drain back with the rest of the apply.
+// take the drain back with the rest of the apply, and each unbounded apply
+// that changes a shared type copies the document's state vector, the
+// transaction's delete set and the pending moves into a journal of fn's
+// writes before fn runs.
 func WithApplyRepair(fn func(txn *Transaction, view *ApplyView) error) DocOption {
 	return func(d *Doc) { d.applyRepair = fn }
 }
@@ -101,9 +114,10 @@ func (d *Doc) SetApplyRepair(fn func(txn *Transaction, view *ApplyView) error) {
 // endRemoteApply (applyV1Txn), or inside the drain of the drain apply a
 // guarded landing runs after it (drainAfterApply). An apply with no journal
 // gets one for the repair's writes alone, which an error takes back, with
-// the transaction's records of moves and subdocuments, while the update
-// stands. It reports the repair's writes on ApplyUpdateV1Outcome's
-// ApplyOutcome.Rewritten.
+// the store's waiting moves and the transaction's records of moves, of move
+// targets to arbitrate again and of subdocuments, as a whole rollback gives
+// them back (applyJournal.rollBack), while the update stands. It reports
+// the repair's writes on ApplyUpdateV1Outcome's ApplyOutcome.Rewritten.
 func runApplyRepair(txn *Transaction) (err error) {
 	d := txn.doc
 	repair := d.applyRepair
@@ -115,10 +129,11 @@ func runApplyRepair(txn *Transaction) (err error) {
 	var undo *applyJournal
 	var moved drainMoved
 	var subdocs drainSubdocs
+	var rearbitrate map[*abstractType]map[*Item]struct{}
 	if txn.applyJournal() == nil {
 		undo = newApplyJournal(txn, d.store.StateVector())
 		txn.beginBoundedApply().journal = undo
-		moved, subdocs = movedAt(txn), subdocsAt(txn)
+		moved, subdocs, rearbitrate = movedAt(txn), subdocsAt(txn), rearbitrateAt(txn)
 	}
 	view := newApplyView(d, txn, false)
 	func() {
@@ -145,8 +160,10 @@ func runApplyRepair(txn *Transaction) (err error) {
 	if undo != nil {
 		if err != nil {
 			undo.rollBackTo(txn, &undo.start)
+			undo.pendingMoves.restore(d.store)
 			moved.restore(txn)
 			subdocs.restore(txn)
+			txn.rearbitrate = rearbitrate
 		}
 		if state == nil && txn.boundedApply.checkPanic == nil {
 			txn.boundedApply = nil
@@ -158,6 +175,19 @@ func runApplyRepair(txn *Transaction) (err error) {
 		txn.outcome.Rewritten = true
 	}
 	return err
+}
+
+// rearbitrateAt is a copy of the move targets txn is to arbitrate again at
+// its commit (Transaction.rearbitrate), nil when there are none.
+func rearbitrateAt(txn *Transaction) map[*abstractType]map[*Item]struct{} {
+	if len(txn.rearbitrate) == 0 {
+		return nil
+	}
+	at := make(map[*abstractType]map[*Item]struct{}, len(txn.rearbitrate))
+	for parent, targets := range txn.rearbitrate {
+		at[parent] = maps.Clone(targets)
+	}
+	return at
 }
 
 // isApplyRefusal is whether r is a panic an apply's own accounting raises to
