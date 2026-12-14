@@ -16,8 +16,11 @@ package crdt
 // of its subtree (ApplyView.ItemID, ApplyView.SubtreeIDs). The update's
 // sender still holds the deletions dropped, and a provider that relays the
 // update as its sender sent it relays them too: in provider/websocket
-// Server.RelayIntegratedOnly relays the commit, which holds none of them, to
-// the other peers instead, and Server.RelayRewrittenApplies adds the sender.
+// Server.RelayIntegratedOnly relays the commit, which holds none of them,
+// instead - to the other peers, and to the sender as well when the apply's
+// drain of the pending queue landed something - and
+// Server.RelayRewrittenApplies, set with it, sends the commit to the sender
+// too whenever the filter dropped a range of an apply that stood.
 //
 // fn is not called for an update that deletes nothing, nor for
 // ApplyUpdateV2, and it runs for every remote V1 apply, bounded or not, so

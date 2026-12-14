@@ -52,8 +52,12 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 // refusal and returns nil commits the write half made. fn's writes commit
 // with the apply: they are in the commit's update, which the OnUpdate
 // observers, every open UpdateLog, ApplyOutcome.Integrated and
-// OnGuardedCommit are handed, the commit note reads them, and the apply's
-// budget and report count them as the apply's. They are written under the
+// OnGuardedCommit are handed, and the commit note reads them. After an
+// apply's own drain, the apply's budget and report (WithApplyBudget,
+// WithApplyReport) count them as the apply's. In the drain a guarded landing
+// runs after it they count as what that drain lands: in the report's
+// Structs, Split and StateBytes and in the budget's Split, and in neither
+// Integrated nor Bytes nor the budget of either. They are written under the
 // document's client ID, so the remote transaction moves the document's own
 // clock, and the document takes a new client ID once it commits, as after
 // any remote transaction that does: each commit a repair writes in adds a
@@ -71,9 +75,10 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 // drains the ordinary pending queue is two applies (SetJudgedOrigins), and
 // fn runs after each that stands, so it should leave alone what it has
 // repaired. In the second, the drain, fn runs inside the drain and before
-// the apply check judges it: the check sees fn's writes with what the drain
-// landed (ApplyView.Drained), and they count as the drain's landing and not
-// in the apply's budget.
+// the apply check would judge it. The check judges that drain only on a
+// document with an apply check, and only when the queue held parked structs
+// or parked deletes as the drain began; then it sees fn's writes with what
+// the drain landed (ApplyView.Drained).
 //
 // An error from fn fails the apply, wrapped with ErrApplyRepair. An apply
 // that keeps a journal - every remote apply of a bounded document whose
@@ -91,10 +96,13 @@ var errApplyCallbackPanicked = errors.New("crdt: the document's apply repair or 
 //
 // While a repair is set, a journaled apply keeps its record of what its
 // drain changed until the apply ends, so that a repair's error can still
-// take the drain back with the rest of the apply, and each unbounded apply
-// that changes a shared type copies the document's state vector, the
-// transaction's delete set and the pending moves into a journal of fn's
-// writes before fn runs.
+// take the drain back with the rest of the apply. Each unbounded apply that
+// changes a shared type, before fn runs, begins a journal of fn's writes:
+// it copies the document's state vector, the transaction's delete set and
+// its record of changed types, the names of the document's root types, the
+// pending moves and the record of which parked deletes moved, and the
+// transaction's records of moves, of move targets to arbitrate again and of
+// subdocuments.
 func WithApplyRepair(fn func(txn *Transaction, view *ApplyView) error) DocOption {
 	return func(d *Doc) { d.applyRepair = fn }
 }
