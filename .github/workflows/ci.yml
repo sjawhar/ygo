@@ -1,4 +1,6 @@
 name: CI
+# After a lost dispatch answer, legion gh (cybermonklabs/legion) finds this run by the id in its title.
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
 on:
   push:
@@ -21,6 +23,12 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
