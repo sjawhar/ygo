@@ -134,6 +134,9 @@ func allocatedBy(f func()) uint64 {
 // default cap it holds the decoded set; parked whole with the cap lifted it
 // also holds the store's own copy.
 func TestUnit_ApplyUpdate_ADeleteSetAllocatesInProportionToItsBytes(t *testing.T) {
+	if raceEnabled {
+		t.Skip("about 30 s under the race detector, a quarter of the package's race job; the coverage job runs it")
+	}
 	const atTheCap, capLifted = 20, 36
 	for _, format := range applyFormats {
 		for _, shape := range craftedDeleteSets(format.v2) {
