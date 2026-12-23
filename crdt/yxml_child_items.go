@@ -1,10 +1,10 @@
 package crdt
 
-// EachChildItem calls fn for each item of f's child list, in order, deleted children included:
-// the item's ID and whether it is deleted. Together with a state vector and a delete set taken
-// earlier, it tells which children were live then (an ID below the vector's clock and outside
-// that delete set) and which are live now, without reading any child's content. It stops when fn
-// returns false.
+// EachChildItem calls fn with each child's ID and deletion status, in child-list
+// order. It includes a separate ID for each child in a merged tombstone. With an
+// earlier state vector and delete set, this distinguishes children live then
+// from children live now without reading their content. It stops when fn returns
+// false.
 //
 // Like EachChild, it does not take the document lock. Call it inside a transaction
 // or otherwise prevent concurrent document writes. The callback must not modify
