@@ -14,10 +14,22 @@ func (f *YXmlFragment) EachChildItem(fn func(id ID, deleted bool) bool) {
 		if item.ParentSub != nil {
 			continue
 		}
-		if !fn(item.ID, item.Deleted) {
-			return
+		for i := range childItemSpan(item) {
+			id := ID{Client: item.ID.Client, Clock: item.ID.Clock + i}
+			if !fn(id, item.Deleted) {
+				return
+			}
 		}
 	}
+}
+
+// A merged ContentDeleted item represents one deleted child per clock.
+// A live child, or a deleted child whose type is still held, occupies one clock.
+func childItemSpan(item *Item) uint64 {
+	if deleted, ok := item.Content.(*ContentDeleted); ok {
+		return deleted.Len()
+	}
+	return 1
 }
 
 // ChildrenHolding names, for every item ids covers, the item of f's child whose subtree holds it:
@@ -28,9 +40,10 @@ func (f *YXmlFragment) EachChildItem(fn func(id ID, deleted bool) bool) {
 // struct keeps no parent to follow), and items outside f's child subtrees, including
 // an element's own attributes when called on its embedded fragment.
 //
-// It walks each range of ids item by item, so its work follows the items ids covers,
-// not their characters. Like EachChild, it does not take the document lock. Call it
-// inside a transaction or otherwise prevent concurrent document writes.
+// It looks up each stored item once per range, then expands merged tombstones
+// only for the child IDs the range covers. Like EachChild, it does not take the
+// document lock. Call it inside a transaction or otherwise prevent concurrent
+// document writes.
 func (f *YXmlFragment) ChildrenHolding(ids *IDSet) (children []ID, untraced *IDSet) {
 	untraced = NewIDSet()
 	if ids == nil || ids.IsEmpty() {
@@ -50,10 +63,17 @@ func (f *YXmlFragment) ChildrenHolding(ids *IDSet) (children []ID, untraced *IDS
 					break
 				}
 				next := min(item.ID.Clock+item.Content.Len(), end)
-				if child, ok := f.childHolding(item); ok {
-					if _, seen := named[child]; !seen {
-						named[child] = struct{}{}
-						children = append(children, child)
+				if child := f.childHolding(item); child != nil {
+					id, count := child.ID, uint64(1)
+					if child == item && childItemSpan(child) > 1 {
+						id.Clock, count = clock, next-clock
+					}
+					for i := range count {
+						current := ID{Client: id.Client, Clock: id.Clock + i}
+						if _, seen := named[current]; !seen {
+							named[current] = struct{}{}
+							children = append(children, current)
+						}
 					}
 				} else {
 					untraced.Add(client, clock, next-clock)
@@ -65,21 +85,20 @@ func (f *YXmlFragment) ChildrenHolding(ids *IDSet) (children []ID, untraced *IDS
 	return children, untraced
 }
 
-// childHolding follows item's parents up to f, and answers the ID of the item of f's child it
-// passes through last.
-func (f *YXmlFragment) childHolding(item *Item) (ID, bool) {
+// childHolding walks up to f and returns the direct child that holds item.
+func (f *YXmlFragment) childHolding(item *Item) *Item {
 	for item != nil {
 		parent := item.Parent
 		if parent == nil {
-			return ID{}, false
+			return nil
 		}
 		if parent == &f.abstractType {
 			if item.ParentSub != nil {
-				return ID{}, false
+				return nil
 			}
-			return item.ID, true
+			return item
 		}
 		item = parent.item
 	}
-	return ID{}, false
+	return nil
 }

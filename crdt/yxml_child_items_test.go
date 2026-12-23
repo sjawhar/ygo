@@ -135,3 +135,51 @@ func TestUnit_YXmlFragment_ChildrenHoldingLeavesOwnAttributeUntraced(t *testing.
 	assert.Empty(t, children, "an element's attribute is not one of its children")
 	assert.True(t, ExcludeIDSet(changes.Inserts, untraced).IsEmpty(), "the attribute's ID is untraced")
 }
+
+func TestUnit_YXmlFragment_ChildrenHoldingMergedDeletedChildren(t *testing.T) {
+	t.Parallel()
+	doc := New(WithClientID(1))
+	root := doc.GetXmlFragment("root")
+	doc.Transact(func(txn *Transaction) {
+		for i := range 4 {
+			root.InsertElement(txn, i, NewYXmlElement("paragraph"))
+		}
+	})
+	readItems := func(f *YXmlFragment) ([]ID, []bool) {
+		var ids []ID
+		var deleted []bool
+		f.EachChildItem(func(id ID, gone bool) bool {
+			ids, deleted = append(ids, id), append(deleted, gone)
+			return true
+		})
+		return ids, deleted
+	}
+	before, _ := readItems(root)
+	require.Len(t, before, 4)
+
+	doc.Transact(func(txn *Transaction) { root.Delete(txn, 1, 1) })
+	sv, ds := doc.StateVector(), DeleteSetFromDoc(doc)
+	doc.Transact(func(txn *Transaction) { root.Delete(txn, 1, 1) })
+	RunGC(doc)
+	tombstone := doc.store.Find(before[1])
+	require.NotNil(t, tombstone)
+	require.Same(t, tombstone, doc.store.Find(before[2]), "adjacent deletions merged into one item")
+	require.IsType(t, &ContentDeleted{}, tombstone.Content)
+
+	changed := changedSince(t, doc, sv, ds)
+	loaded := New(WithClientID(2))
+	require.NoError(t, ApplyUpdateV1(loaded, EncodeStateAsUpdateV1(doc, nil), nil))
+	for _, f := range []*YXmlFragment{root, loaded.GetXmlFragment("root")} {
+		ids, deleted := readItems(f)
+		assert.Equal(t, before, ids, "each original child retains its ID and position")
+		assert.Equal(t, []bool{false, true, true, false}, deleted)
+		children, untraced := f.ChildrenHolding(changed)
+		assert.Equal(t, []ID{before[2]}, children, "only the second ID of the merged tombstone changed")
+		assert.True(t, untraced.IsEmpty())
+		both := NewIDSet()
+		both.Add(before[1].Client, before[1].Clock, 2)
+		children, untraced = f.ChildrenHolding(both)
+		assert.Equal(t, before[1:3], children)
+		assert.True(t, untraced.IsEmpty())
+	}
+}
