@@ -1,3 +1,16 @@
+## v1.55.1-legion.32
+
+### Identify the XML children an update changed
+
+Use `YXmlFragment.ChildrenHolding` to map item IDs from an update or delete
+set to the fragment's direct children. It returns IDs it cannot trace
+separately. Use `YXmlFragment.EachChildItem` to walk child IDs in order,
+including deleted items, without reading their content.
+
+Both methods leave locking to the caller, as `EachChild` does. Call them
+inside a transaction or otherwise prevent concurrent document writes.
+There is no wire format change.
+
 ## v1.55.1-sami.41
 
 This fork release retains the complete

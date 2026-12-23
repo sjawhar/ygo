@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.32] — 2026-12-23
+
+### Added
+
+- **`crdt`: XML child-item queries.** `YXmlFragment.ChildrenHolding` maps
+  changed item IDs to their direct children and returns IDs it cannot trace.
+  `YXmlFragment.EachChildItem` walks child IDs in order, including deleted
+  items. Callers must prevent concurrent document writes.
+
 ## [1.55.1-sami.41] — 2026-12-02
 
 Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11).
