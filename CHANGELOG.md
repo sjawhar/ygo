@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-inserted-journal] — 2026-12-29
+
+### Added
+
+- `ApplyView.EachInserted` visits every newly integrated item, including roots that no named handle opened, in integration order.
+- `InsertedItem.Values` preserves every value of a keyed `ContentAny` or `ContentJSON` entry.
+- `ApplyView.EachDeleted` visits newly deleted content before collection, including partial strings and children of deleted shared types.
+- `ApplyView.EachPendingDelete` exposes the document's waiting deletion ranges during a judged apply.
+
 ## [1.55.1-judged-applies] — 2026-12-09
 
 ### Added

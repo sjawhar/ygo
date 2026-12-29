@@ -1,3 +1,13 @@
+## v1.55.1-inserted-journal
+
+Judged applies can inspect every insertion, including content under unopened roots, through `ApplyView.EachInserted`.
+Keyed entries expose all their values through `InsertedItem.Values`, while the existing `Content` field keeps its final-value behavior.
+
+`ApplyView.EachDeleted` reports only content newly deleted by the current judged apply, before garbage collection, and identifies content that the same apply inserted.
+`ApplyView.EachPendingDelete` reports the document's waiting deletion ranges, including during guarded landing.
+The views are read-only and valid only inside the apply check.
+The new iterators use the existing apply records and do not scan the document's old content.
+
 ## v1.55.1-judged-applies
 
 This member adds opt-in judged origins and guarded parking. There is no Yjs
