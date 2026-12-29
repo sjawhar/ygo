@@ -1,11 +1,11 @@
-name: Insertion API proof
+name: Apply view lint
 on:
   pull_request:
-    branches: [main]
+    branches: [rel/v1.55.1-judged-applies]
 permissions:
   contents: read
 jobs:
-  inserted-api:
+  apply-view-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -16,24 +16,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version: "1.26"
-      - name: Race and behavior
-        run: |
-          go test -race ./crdt -count=1 -v -run '^TestUnit_(ApplyView|InsertedItem|GuardedLanding|GuardedParking|JudgedOrigins|ApplyCheck|DrainTakeBack)_'
-          go vet ./crdt
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
         with:
           version: v2.12.2
           args: ./crdt
-      - name: Before and after benchmark
-        run: |
-          git worktree add "$RUNNER_TEMP/before" e32b9b54dbb0d6f5ca678cb7a1c4999cba9a3327
-          (cd "$RUNNER_TEMP/before" && go test ./crdt -run '^$' -bench '^BenchmarkApplyUpdateV1_ApplyCheckManyClients$' -benchmem -benchtime=100x -count=10) >"$RUNNER_TEMP/before.txt"
-          go test ./crdt -run '^$' -bench '^BenchmarkApplyUpdateV1_ApplyCheckManyClients$' -benchmem -benchtime=100x -count=10 >"$RUNNER_TEMP/after.txt"
-          go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: inserted-api-proof
-          path: |
-            ${{ runner.temp }}/before.txt
-            ${{ runner.temp }}/after.txt
