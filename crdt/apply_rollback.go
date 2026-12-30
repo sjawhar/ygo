@@ -131,9 +131,10 @@ type applyJournal struct {
 	// apply begins, so an apply runs a check only beside the journal that can
 	// take back what the check refuses.
 	check func(origin any, view *ApplyView) error
-	// touched is the clients the apply added or parked a struct for outside
-	// its drain, kept only beside a check (touch), so whether the update
-	// changed the document is asked of their clocks alone (checkApply);
+	// touched is the clients the apply added or parked a struct for, its drain
+	// included, kept only beside a check (touch), so whether the update changed
+	// the document is asked of their clocks alone (checkApply, before the drain),
+	// and a frame's relay is read from their structs alone (touchedClients);
 	// touchedBuf holds a keystroke's few without an allocation.
 	touched    []ClientID
 	touchedBuf [4]ClientID
@@ -264,7 +265,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
 	j.check = d.applyCheck
-	txn.frame.bound(state, &j.tally)
+	txn.frame.bound(state, j)
 }
 
 // pendingMovesAt is the store's pending moves as a point of an apply found
@@ -1399,15 +1400,15 @@ func noteIntegrated(txn *Transaction, item *Item) {
 	}
 	if !j.inDrain() {
 		t.integrated(item)
-		j.touch(item.ID.Client)
 	}
+	j.touch(item.ID.Client)
 }
 
-// touch records client, whose struct the apply outside its drain is about to
-// add to the store or park (noteIntegrated), for the apply check: every struct
-// the update adds enters the store through noteIntegrated, so the clients
-// recorded are every client whose clock the update can have moved
-// (Transaction.changesDocAmong). A run of one client's structs is recorded
+// touch records client, whose struct the apply is about to add to the store or
+// park (noteIntegrated), for the apply check and for the relay of a frame: every
+// struct that the update or its drain adds enters the store through
+// noteIntegrated, so the clients recorded are every client whose clock they can
+// have moved (Transaction.changesDocAmong, Transaction.touchedClients). A run of one client's structs is recorded
 // once. It records nothing on a document with no check, or with no journal.
 func (j *applyJournal) touch(client ClientID) {
 	if j == nil || j.check == nil {

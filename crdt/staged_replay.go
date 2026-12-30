@@ -43,9 +43,10 @@ const (
 //
 // A sender that connects again repeats all that it has not seen acknowledged. Of
 // such a frame, the clocks that wait in the queue stay there with the bytes that
-// arrived first, and belong to the message that brought them. A deletion that
-// waits stays its first owner's too (SetDeleteOwners). Only the rest is the
-// frame's own.
+// arrived first, and belong to the message that brought them. So a server that
+// relays a frame as it was sent can pass on other content for them than the document
+// has. A deletion that waits stays its first owner's too (SetDeleteOwners). Only the
+// rest is the frame's own.
 //
 // Where the frame's own structs that must wait have no room, what can go is
 // applied, checked and committed alone. The observers of that commit run, and
@@ -59,11 +60,12 @@ const (
 // SetGuardedRetry makes room for it.
 //
 // When the apply returns, each struct and each deletion of the frame is in one
-// place: the document has it or keeps it waiting, or the PartialApplyError names
-// it. The apply returns nil only where the error would name nothing, also where the
-// document refused for good what the frame repeats, or what began to wait after it
-// arrived. What a frame committed is in the update that ApplyUpdateV1Held returns
-// with the error.
+// place: the document has it, keeps the struct in the guarded queue or the deletion
+// waiting, or the PartialApplyError names it. A struct that waits only in the
+// ordinary queue is named too. The apply returns nil only where the error would name
+// nothing, also where the document refused for good what the frame repeats, or what
+// began to wait after it arrived. What a frame committed is in the update that
+// ApplyUpdateV1Held returns with the error.
 //
 // A part takes its room in the order of the parts. So a part that only waits can
 // take the last place from one that has more to bring, and then a frame that would
@@ -186,7 +188,9 @@ func (v *ApplyView) FramePart() (FramePart, bool) {
 
 // FrameRest is what the document does not keep of the message that FramePart
 // names once the part commits: what the caller must store to know it again. It
-// has no Ranges and no Deletes where the message is complete. The caller may keep
+// has no Ranges and no Deletes where the message is complete. A deletion of an owed
+// part that another message has made stays in Deletes until a frame brings it for this
+// part, since looking for it would read every struct that it covers. The caller may keep
 // it. It is empty where FramePart is false, and panics once the view's callback
 // has returned.
 func (v *ApplyView) FrameRest() OwedPart {
@@ -265,9 +269,6 @@ type stagedFrame struct {
 	// frame brings something of, in that order, and then the frame's own message.
 	given []OwedPart
 	parts []*stagedPart
-	// queued is the clocks of the frame that waited in the guarded queue when it
-	// arrived.
-	queued map[ClientID][]ClockRange
 
 	// structs is the clocks of each struct as the sender wrote it, nil until a
 	// transaction has decoded the frame. carried is structs with those that follow
@@ -314,11 +315,11 @@ type stagedFrame struct {
 	// charged is what the first transaction was charged for the parts of the frame
 	// that it did not apply.
 	charged struct{ structs, bytes int }
-	// tally is that of the last transaction. split and scans are what the document
+	// journal is that of the last transaction. split and scans are what the document
 	// allowed the first one, split less what has been used, and negative and zero
 	// for no limit. scanned is the scans used, and ownScans those of the last
 	// transaction before its drain.
-	tally    *applyTally
+	journal  *applyJournal
 	split    int
 	scans    int
 	scanned  int
@@ -326,8 +327,8 @@ type stagedFrame struct {
 	// decoded is what a transaction decoded that was taken back for a retry of the
 	// queue, for the report of the next.
 	decoded int
-	// relays keeps in landed an update of each commit of a frame that takes more
-	// than one, for a caller that forwards what landed.
+	// relays keeps in landed the update of each commit after which the apply can
+	// still return an error, for a caller that then forwards what landed.
 	relays bool
 	landed [][]byte
 }
@@ -399,8 +400,8 @@ var errOfferGuarded = errors.New("the messages that wait are offered first")
 // first; the others are given what is left of it (take). The first can be taken
 // back for one retry of the queue (SetGuardedRetry). Each other one that is not
 // the last commits something of the frame, and each after it needs a part that was
-// ready or a clock that has arrived since, so the frame's own structs and the
-// queue's messages bound them.
+// ready, a clock that has arrived since or room that a drain or a landing has made, so
+// the frame's own structs and the queue's messages bound them.
 func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*Transaction) error) error {
 	var drain error
 	for {
@@ -421,13 +422,11 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 			return f.partial(d, err, nil)
 		case f.now == nil && f.structs != nil && f.commits == 0:
 			return ErrPendingCap
-		case f.now == nil && f.structs != nil:
-			return f.ends(d, drain)
 		}
 		if drain == nil {
 			drain = err
 		}
-		if f.structs == nil || !f.goesOn(d) {
+		if f.now == nil || !f.goesOn(d) {
 			return f.ends(d, drain)
 		}
 	}
@@ -458,9 +457,13 @@ func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply fu
 			f.stands(d)
 		}
 		if errors.Is(err, errOfferGuarded) {
-			f.decoded = f.tally.decoded
+			f.decoded = f.journal.tally.decoded
 			d.guarded.force = true
 		}
+		// This commit stands, but the apply can still return an error: this one or that
+		// of an earlier commit's drain (commits), what is left of the frame, a later
+		// commit that tells of an owed part and is refused (given), or a landing that
+		// refuses a struct that waits (stored).
 		if f.relays && (err != nil || f.commits > 1 || f.incomplete() || len(f.given) > 0 || !f.stored(d.store)) {
 			txn.landed = &piece
 		}
@@ -514,25 +517,25 @@ func (f *stagedFrame) goesOn(d *Doc) bool {
 	}
 	// The last transaction had room for this part and chose another, or its drain or
 	// a landing has made room.
-	f.room, f.deleteRoom = d.parkingRoom()
-	at, vain := f.needs.first(f.room, f.deleteRoom)
+	at, vain := f.needs.first(d.parkingRoom())
 	f.reads -= vain
 	if at >= 0 {
 		return true
 	}
-	// The last commit, or a landing behind it, can have completed an owed part.
-	return !f.swept && f.settlesPart(d)
+	// The last commit, or a landing behind it, can have completed an owed part. The
+	// caller is not told of one while another lacks room (choose).
+	return !f.swept && len(f.lacking) == 0 && f.settlesPart(d)
 }
 
 // repeatsStalled reports whether the frame repeats a message that waits although
 // the document has all that it depends on, and that no landing is due for.
 func (f *stagedFrame) repeatsStalled(d *Doc) bool {
-	if len(f.queued) == 0 || d.guarded.ready(d.store) {
+	if len(f.repeats) == 0 || d.guarded.ready(d.store) {
 		return false
 	}
 	stalled, _ := d.guarded.withoutHeld(d.store).partitionReady(d.store)
 	for client, clocks := range stalled.clocksPast(d.store) {
-		if len(intersectRanges(clocks, f.queued[client])) > 0 {
+		if len(intersectRanges(clocks, f.carried[client])) > 0 {
 			return true
 		}
 	}
@@ -645,11 +648,12 @@ func (f *stagedFrame) take(txn *Transaction, room, deleteRoom int, pending, grou
 
 // bound keeps the transactions of f together within what the document allowed
 // the first of them, so that a frame gets no more for going in parts.
-func (f *stagedFrame) bound(state *boundedApplyState, tally *applyTally) {
+func (f *stagedFrame) bound(state *boundedApplyState, journal *applyJournal) {
 	if f == nil {
 		return
 	}
-	if f.tally == nil {
+	tally := &journal.tally
+	if f.journal == nil {
 		f.split, f.scans = tally.budget.Split, state.scanLimit
 	} else {
 		if f.split >= 0 && (tally.budget.Split < 0 || tally.budget.Split > f.split) {
@@ -660,16 +664,16 @@ func (f *stagedFrame) bound(state *boundedApplyState, tally *applyTally) {
 		}
 	}
 	tally.decoded, f.decoded = f.decoded, 0
-	f.tally = tally
+	f.journal = journal
 }
 
 // spend takes what txn's apply used off what f was allowed.
 func (f *stagedFrame) spend(txn *Transaction) {
-	if f.tally == nil {
+	if f.journal == nil {
 		return
 	}
 	if f.split >= 0 {
-		f.split = max(f.split-f.tally.split, 0)
+		f.split = max(f.split-f.journal.tally.split, 0)
 	}
 	if txn.doc.integrateScanBudget == nil {
 		f.scanned += f.ownScans // the drain has an allowance of its own (drainParked)
@@ -1025,16 +1029,22 @@ func outsideClocks(left *guardedQueue, deletes map[ClientID][]ClockRange, reach 
 // reach stay in ranges: the content that this apply brings with its deletion would
 // be shown until another apply drains.
 func withoutWaiting(txn *Transaction, client ClientID, ranges []ClockRange, reach uint64) []ClockRange {
-	parked := txn.doc.store.pendingDs.clients[client]
+	if !txn.apply.noPendingRetry {
+		reach = 0
+	}
+	return txn.doc.store.withoutWaitingDeletes(client, ranges, reach)
+}
+
+// withoutWaitingDeletes is ranges without client's deletions that wait and are not
+// below from. It asks for each range apart, since very many can wait between two.
+func (s *StructStore) withoutWaitingDeletes(client ClientID, ranges []ClockRange, from uint64) []ClockRange {
+	parked := s.pendingDs.clients[client]
 	if len(parked) == 0 {
 		return ranges
 	}
 	var left []ClockRange
 	for _, r := range ranges {
-		waiting := clockRangesOf(deletesTouching(parked, r))
-		if txn.apply.noPendingRetry {
-			waiting = subtractRanges(waiting, []ClockRange{{0, reach}})
-		}
+		waiting := subtractRanges(clockRangesOf(deletesTouching(parked, r)), []ClockRange{{0, from}})
 		left = append(left, subtractRanges([]ClockRange{r}, waiting)...)
 	}
 	return left

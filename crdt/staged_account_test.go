@@ -89,11 +89,21 @@ func newAccountRoom(t *testing.T, seed uint64, seen map[string]int, send account
 	}
 	r.OnGuardedRefused(func([]ID, error) { seen["messages refused as they landed"]++ })
 	r.OnGuardedCommit(func(update []byte, _ any) { r.relay(update) })
-	r.OnUpdate(func(_ []byte, origin any) {
+	committed := func(origin any) {
 		r.commits[origin]++
 		if r.inside == 1 && rng.IntN(3) == 0 {
 			seen["frames between two commits"]++
 			r.frame(r.between(r.outer))
+		}
+	}
+	if seed%2 == 0 {
+		r.OnUpdate(func(_ []byte, origin any) { committed(origin) })
+		return r
+	}
+	// With no observer of updates a commit encodes none, and the relay is encoded apart.
+	r.OnAfterTransaction(func(txn *Transaction) {
+		if txn.changesDoc() {
+			committed(txn.Origin)
 		}
 	})
 	return r

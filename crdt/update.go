@@ -226,20 +226,30 @@ func holdsUpdate(txn *Transaction, update []byte) bool {
 // deletions it has made and the structs and deletions it parked, or returns nil
 // when there are none. Each client's new structs are found by binary search
 // from txn.beforeState, so the cost is proportional to the clients in the
-// store plus what txn added, parked and took out of the queue. A client's
+// store, or for a frame those that it touched, plus what txn added, parked and
+// took out of the queue. A client's
 // parked structs follow its added ones, whole, past a skip where the store has
 // a gap, so a reader parks each as the store did. Called with the document
 // lock held.
 func encodeTxnV1Locked(txn *Transaction) []byte {
 	store := txn.doc.store
 	perClient := make(map[ClientID][]*Item)
-	for client, items := range store.clients {
-		from := txn.beforeState.Clock(client)
+	added := func(client ClientID) {
+		items, from := store.clients[client], txn.beforeState.Clock(client)
 		i := sort.Search(len(items), func(i int) bool {
 			return items[i].ID.Clock+items[i].Content.Len() > from
 		})
 		if i < len(items) {
 			perClient[client] = items[i:]
+		}
+	}
+	if touched, known := txn.touchedClients(); known {
+		for _, client := range touched {
+			added(client)
+		}
+	} else {
+		for client := range store.clients {
+			added(client)
 		}
 	}
 	var record transactionParked

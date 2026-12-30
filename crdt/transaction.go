@@ -147,6 +147,8 @@ type transactionParked struct {
 	left []*Item
 }
 
+func (p *transactionParked) any() bool { return p != nil && len(p.items)+len(p.deletes) > 0 }
+
 // parkRecord allocates the document's record only when a transaction parks.
 func (t *Transaction) parkRecord() *transactionParked {
 	s := t.doc.store
@@ -205,6 +207,16 @@ func (t *Transaction) changesDocAmong(clients []ClientID) bool {
 		}
 	}
 	return false
+}
+
+// touchedClients is every client that t can have added a struct of, for a
+// transaction that applies a part of a frame and kept that list. It can name one
+// twice, or one whose structs only wait.
+func (t *Transaction) touchedClients() (clients []ClientID, known bool) {
+	if t.frame == nil || t.frame.now == nil || t.frame.journal.check == nil {
+		return nil, false
+	}
+	return t.frame.journal.touched, true
 }
 
 // Ctx returns the context associated with this transaction. Transactions

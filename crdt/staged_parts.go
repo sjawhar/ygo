@@ -158,7 +158,7 @@ func (f *stagedFrame) leaveToFirst(parts map[int]*stagedPart, kind func(*OwedPar
 // clocks or a waiting struct begin and end. It gives nobody the structs that wait.
 func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stagedPart, part func(int) *stagedPart) error {
 	const queue = -1
-	f.queued, f.repeats, f.shared = make(map[ClientID][]ClockRange), make(map[ClientID][]ClockRange), make(map[ClientID][]stagedPiece)
+	f.repeats, f.shared = make(map[ClientID][]ClockRange), make(map[ClientID][]stagedPiece)
 	spans := make(map[ClientID]ClockRange, len(all))
 	for client, carried := range f.carried {
 		if len(carried) > 0 {
@@ -169,9 +169,6 @@ func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stage
 	for client, items := range all {
 		below := []ClockRange{{0, d.store.NextClock(client)}}
 		waiting := subtractRanges(d.waitingNear(client, spans[client]), below)
-		if repeated := intersectRanges(f.carried[client], waiting); len(repeated) > 0 {
-			f.queued[client] = repeated
-		}
 		var owners []listedClocks
 		for _, r := range waiting {
 			owners = append(owners, listedClocks{r, queue})
@@ -704,9 +701,6 @@ func (d *Doc) waitingNear(client ClientID, r ClockRange) []ClockRange {
 // deletionsMissing is what of ranges, which are in order, d has neither deleted nor
 // keeps a deletion waiting for.
 func (d *Doc) deletionsMissing(client ClientID, ranges []ClockRange) []ClockRange {
-	if len(ranges) == 0 {
-		return nil
-	}
 	items, next := d.store.clients[client], d.store.NextClock(client)
 	var undone []ClockRange
 	for _, r := range ranges {
@@ -720,7 +714,7 @@ func (d *Doc) deletionsMissing(client ClientID, ranges []ClockRange) []ClockRang
 			undone = append(undone, ClockRange{from, r.end() - from})
 		}
 	}
-	return mergeRanges(subtractRanges(undone, clockRangesOf(deletesTouching(d.store.pendingDs.clients[client], spanOf(ranges)))))
+	return d.store.withoutWaitingDeletes(client, mergeRanges(undone), 0)
 }
 
 // clocksMissing is ranges, which are in order, without the clocks of client that d

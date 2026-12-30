@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"runtime"
@@ -104,6 +105,106 @@ func TestUnit_StagedReplay_AKeystrokeCostsTheSameBesideWhatIsOwed(t *testing.T) 
 	assert.Less(t, many.reads, 150*few.reads)
 	assert.Less(t, many.allocs, 1.5*few.allocs)
 	assert.Less(t, many.bytes, 1.5*few.bytes)
+}
+
+// A document keeps the client of every page that has ever typed in it. Each apply reads
+// all of them a few times, and what a provider relays must not add to that.
+func TestUnit_StagedReplay_ARelayedKeystrokeReadsNoMoreOfManyClients(t *testing.T) {
+	missing := ID{Client: 7}
+	for _, row := range []struct {
+		name   string
+		owed   []OwedPart
+		update []byte
+	}{
+		// The deletion answers at once whether the commit changed the document. Else that
+		// question reads as many clients as the order of a map has it.
+		{"of a page that is owed something", []OwedPart{{ID: 1, Ranges: map[ClientID][]ClockRange{20: {{5, 1}}}}},
+			updateDeleting(map[ClientID][]DeleteRange{5: {{Clock: 0, Len: 1}}}, follows(ID{Client: 6}, ID{Client: 5}, "k"))},
+		{"that must wait", nil, craftedUpdate(follows(ID{Client: 6}, missing, "k"))},
+	} {
+		for _, observed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, observed %t", row.name, observed), func(t *testing.T) {
+				reads := func(clients int, staged bool) (n int) {
+					d := newJudgedParkingDoc()
+					items := []*Item{rootItem(ID{Client: 5}, "t", nil, NewContentString("p"))}
+					for i := range clients {
+						items = append(items, rootItem(ID{Client: ClientID(100 + i)}, "u", nil, NewContentString("x")))
+					}
+					require.NoError(t, ApplyUpdateV1(d, craftedUpdate(items...), "load"))
+					for client, items := range d.store.clients {
+						if client >= 100 {
+							items[0].Content = countedContent{items[0].Content, &n}
+						}
+					}
+					if observed {
+						d.OnUpdate(func([]byte, any) {})
+					}
+					if staged {
+						d.SetStagedReplay(func(any) []OwedPart { return row.owed })
+					}
+					n = 0
+					_, _, err := ApplyUpdateV1Held(d, row.update, "page")
+					require.NoError(t, err)
+					return n
+				}
+
+				few, many := reads(100, true)-reads(100, false), reads(1000, true)-reads(1000, false)
+
+				t.Logf("%d more reads beside 100 clients, %d beside 1,000", few, many)
+				assert.Equal(t, few, many)
+			})
+		}
+	}
+}
+
+// The deletions that wait between two that a frame repeats are none of the frame's.
+func TestUnit_StagedReplay_DeletionsFarApartCostTheSameBesideManyBetweenThem(t *testing.T) {
+	cost := func(waiting int) (bytes float64) {
+		ranges := make([]DeleteRange, waiting)
+		for i := range ranges {
+			ranges[i] = DeleteRange{Clock: uint64(10 + 2*i), Len: 1}
+		}
+		ends := updateDeleting(map[ClientID][]DeleteRange{20: {ranges[0], ranges[waiting-1]}})
+		for range 2 { // the first is not counted: it fills what later ones reuse
+			d := newJudgedParkingDoc()
+			d.SetStagedReplay(func(any) []OwedPart { return nil })
+			require.NoError(t, ApplyUpdateV1(d, updateDeleting(map[ClientID][]DeleteRange{20: ranges}), "page"))
+			var err error
+			_, bytes = allocated(func() { err = ApplyUpdateV1(d, ends, "page") })
+			require.NoError(t, err)
+			require.Equal(t, waiting, d.store.pendingDsRanges)
+		}
+		return bytes
+	}
+
+	few, many := cost(1000), cost(10_000)
+
+	t.Logf("%.0f bytes beside 1,000 that wait, %.0f beside 10,000", few, many)
+	assert.Less(t, many, 1.5*few)
+}
+
+// A caller is told of an owed part that is complete only once no other part lacks
+// room, so a transaction for it alone would do nothing.
+func TestUnit_StagedReplay_APartThatIsHeldIsNotTriedWhileAnotherLacksRoom(t *testing.T) {
+	r := newStagedRoom(1)
+	require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(rootItem(ID{Client: 40}, "t", nil, NewContentString("h"))), "load"))
+	require.NoError(t, r.page(waitingM()))
+	r.taken()
+	r.owed = []OwedPart{{ID: "H", Ranges: map[ClientID][]ClockRange{40: {{0, 1}}}}}
+	r.land = func(any) error { return errCheckRefused }
+	transactions := 0
+	r.SetApplyBudget(func(origin any) ApplyBudget {
+		if origin == "page" {
+			transactions++
+		}
+		return noApplyBudget
+	})
+
+	err := r.page(fullResend())
+
+	assert.Equal(t, map[ClientID][]ClockRange{stagedN2.Client: {{stagedN2.Clock, 2}}}, requirePartial(t, err).Rest)
+	assert.Equal(t, []string{"<nil>#0"}, r.commits())
+	assert.Equal(t, 1, transactions)
 }
 
 // Each owed part that a frame brings something of has a commit of its own, and that
@@ -451,6 +552,30 @@ func TestUnit_StagedReplay_APlaceThatADrainFreesIsOffered(t *testing.T) {
 	assert.Equal(t, uint64(1), r.StateVector().Clock(50))
 	assert.Equal(t, 2, r.PendingStats().Guarded)
 	assert.Empty(t, r.owed)
+}
+
+// What the drain of the frame's own commit lands goes to the other pages with the
+// frame, also where the commit encodes no update for an observer.
+func TestUnit_StagedReplay_TheRelayHasWhatTheDrainLanded(t *testing.T) {
+	for _, observed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observed %t", observed), func(t *testing.T) {
+			r, peer := newStagedRoom(2), New(WithGC(false))
+			require.NoError(t, r.page(waitingM()))
+			require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(follows(ID{Client: 50}, stagedN1, "p")), "load"))
+			r.land = func(any) error { return errCheckRefused }
+			if observed {
+				r.OnUpdate(func([]byte, any) {})
+			}
+			more := []*Item{follows(stagedN2, stagedM, "xy"), follows(ID{Client: 60}, stagedM, "z")}
+
+			landed, _, err := ApplyUpdateV1Held(r.Doc, resend(nil, more...), "page")
+
+			requirePartial(t, err)
+			require.NoError(t, ApplyUpdateV1(peer, landed, nil))
+			assert.Equal(t, uint64(1), peer.StateVector().Clock(50))
+			assert.Equal(t, r.StateVector(), peer.StateVector())
+		})
+	}
 }
 
 // A page can have structs wait at every second clock and then send one array over all
