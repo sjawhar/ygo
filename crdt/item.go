@@ -42,12 +42,12 @@ type Item struct {
 	redone *ID
 	// parkedRoots is the allowed-roots list of the remote apply that put this
 	// struct in the pending queue, kept only while the struct waits with no
-	// parent to read a root off, and nil for every other struct and for an
-	// apply that allowed every root. The drain that finally integrates the
-	// struct runs under another update's list; this one is what the struct
-	// must still pass, so a sender cannot write under a root it may not
-	// touch by parking the write until a trusted peer brings the container
-	// (notePark, checkParkedRoot). Never encoded.
+	// parent to read a root off, or in the guarded queue, and nil for every
+	// other struct and for an apply that allowed every root. The drain that
+	// finally integrates the struct runs under another update's list; this
+	// one is what the struct must still pass, so a sender cannot write under
+	// a root it may not touch by parking the write until a trusted peer
+	// brings the container (notePark, checkParkedRoot). Never encoded.
 	parkedRoots []string
 }
 

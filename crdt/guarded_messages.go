@@ -64,10 +64,11 @@ type heldMessage struct {
 	// held lasts until another message lands or is refused, and failed as long
 	// as the list.
 	held, failed bool
-	// at, turn and lands are the messageOrder's: its place in the list, how
-	// often it was placed, and where it is offered, nil while none of it can
-	// land.
+	// at, front, lands and turn are the messageOrder's: its place in the list,
+	// how far it can land, where it is offered, nil while none of it can land,
+	// and how often that has changed.
 	at, turn int
+	front    *messageFront
 	lands    *waiterQueue[messageTurn]
 }
 
@@ -83,13 +84,13 @@ func cloneRanges(ranges map[ClientID][]ClockRange) map[ClientID][]ClockRange {
 	return own
 }
 
-// forOrigin is a landing's Message, a copy because observers are given it.
+// forOrigin is a landing's Message. A message can land once for each of its
+// ranges, so its landings share one: q goes by clocks, not by what readers have.
 func (m *heldMessage) forOrigin() *GuardedMessage {
 	if m == nil {
 		return nil
 	}
-	own := m.clone()
-	return &own
+	return &m.GuardedMessage
 }
 
 // claim adds messages to q's list and reports whether one of them holds a
@@ -128,14 +129,23 @@ func (q *guardedQueue) claimedClocks() map[ClientID][]ClockRange {
 	return taken
 }
 
-// clampRanges keeps ranges, which a caller gave, within the clocks a struct can
-// have, so that adding a length to a clock cannot overflow.
+func (r ClockRange) end() uint64 { return r.Clock + r.Len }
+
+func clocksIn(it *Item) ClockRange { return ClockRange{it.ID.Clock, it.Content.Len()} }
+
+// clampRange keeps r, which a caller gave, within the clocks a struct can have, so
+// that adding its length to its clock cannot overflow.
+func clampRange(r ClockRange) ClockRange {
+	if r.Clock > maxSafeInteger {
+		return ClockRange{}
+	}
+	return ClockRange{r.Clock, min(r.Len, maxSafeInteger+1-r.Clock)}
+}
+
 func clampRanges(ranges []ClockRange) []ClockRange {
-	clamped := make([]ClockRange, 0, len(ranges))
-	for _, r := range ranges {
-		if r.Clock <= maxSafeInteger {
-			clamped = append(clamped, ClockRange{r.Clock, min(r.Len, maxSafeInteger+1-r.Clock)})
-		}
+	clamped := make([]ClockRange, len(ranges))
+	for i, r := range ranges {
+		clamped[i] = clampRange(r)
 	}
 	return clamped
 }
@@ -232,10 +242,7 @@ func (q *guardedQueue) nextLanding(order *messageOrder, s *StructStore) (message
 		ready, _ = q.partitionReady(s)
 		return nil, ready
 	}
-	if message, ready = order.next(s); ready == nil {
-		ready, _ = order.pieces.unnamed(q.claimedClocks()).partitionReady(s)
-	}
-	return message, ready
+	return order.next()
 }
 
 // named is the structs of q that m holds.

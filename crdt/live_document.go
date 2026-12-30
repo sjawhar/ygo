@@ -19,8 +19,9 @@ func (d *Doc) View(fn func(*ApplyView)) {
 // including a remote apply that only parks structs or deletes. A drain of
 // parked structs is part of the apply that drains them. Format cleanup is a
 // separate transaction. An owner's step (Doc.SetDeleteOwners) counts as a
-// change, also where its clocks were deleted before. Refusals and transactions
-// that change nothing do not call fn.
+// change, also where its clocks were deleted before. So does the commit that only
+// tells that the document has come to hold an owed part (Doc.SetStagedReplay).
+// Refusals and other transactions that change nothing do not call fn.
 //
 // The callback runs under the write lock after the changes are integrated,
 // before any observer runs. Use view for document reads. Treat txn as read-only

@@ -3,6 +3,7 @@ package crdt
 import (
 	"cmp"
 	"slices"
+	"sort"
 )
 
 // The pending queue holds what Yjs's pending update holds, since reconnects and
@@ -357,9 +358,14 @@ func (p *pendingUpdate) merges(client ClientID, start, end uint64, gc bool) bool
 	if p.heldStructs() == 0 {
 		return false
 	}
-	p.read()
 	if gc {
 		start, end = max(start, 1)-1, end+1
+	}
+	if p.unread != nil {
+		// The guarded queue is in clock order, so a search of it needs no index.
+		items := p.unread.clients[client]
+		i := sort.Search(len(items), func(i int) bool { return clocksIn(items[i]).end() > start })
+		return i < len(items) && items[i].ID.Clock < end
 	}
 	spans := p.coverOf().spans[client]
 	i := spans.search(func(s clockSpan) bool { return s.end > start })

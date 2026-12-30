@@ -68,7 +68,8 @@ type UpdateLog struct {
 // receive, and what it parked beside them (LoggedUpdate); and also when it
 // parked something and changed nothing, so the log holds every struct and
 // deletion an apply kept. A transaction that changes nothing and parks
-// nothing is not logged, as OnUpdate is not called for it.
+// nothing is not logged, as OnUpdate is not called for it, except a commit that
+// only tells that the document has come to hold an owed part (SetStagedReplay).
 //
 // The first transaction to commit after the log opens also records d's
 // whole state as of just before that transaction: a V1 update, what

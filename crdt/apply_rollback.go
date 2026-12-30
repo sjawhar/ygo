@@ -1427,9 +1427,9 @@ func (j *applyJournal) touch(client ClientID) {
 // (parkWithinUpdatePending), as noteIntegrated records one it integrated:
 // the item is charged against the struct and byte budget, refused when it
 // hangs under a root the document's allowed-roots list does not name, and -
-// when its parent is not resolved yet, so that no root can be read off it -
-// made to carry that list, which authorises it when the drain finally
-// integrates it (checkParkedRoot).
+// when its parent is not resolved yet, so that no root can be read off it, or
+// when it waits in the guarded queue - made to carry that list, which authorises
+// it when the drain finally integrates it (checkParkedRoot).
 //
 // A parked struct is the update's whatever becomes of it. The document holds
 // it in memory from the moment it parks, returns it in its encoded state and
@@ -1449,9 +1449,11 @@ func notePark(txn *Transaction, item *Item) {
 			j.touch(item.ID.Client)
 		}
 	}
-	if item.Parent != nil {
+	if item.Parent != nil && !txn.doc.guardsApply(txn) {
 		// The root is readable now and was just checked; nothing is left to
-		// decide later.
+		// decide later. A guarded struct carries the list all the same: another
+		// sender's struct can take its first clocks, and then what is left of it
+		// lands where that one does, whatever parent it named.
 		return
 	}
 	if len(item.parkedRoots) > 0 {

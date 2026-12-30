@@ -132,14 +132,15 @@ type DeletedItem struct {
 func (v *ApplyView) EachDeleted(visit func(DeletedItem) bool) {
 	v.liveDoc()
 	if j := v.judging(); j != nil {
-		visitDeleted(v.state.txn.Load(), j.start.deleted, j.start.sv, visit)
+		txn := v.state.txn.Load()
+		visitDeleted(txn, txn.deleteSet.since(j.start.deleted), j.start.sv, visit)
 	}
 }
 
-// visitDeleted calls visit for each item txn deleted since its delete set was
-// before, until visit returns false. An item at or past held is one inserted
+// visitDeleted calls visit for each item of deleted, what txn deleted since some
+// point, until visit returns false. An item at or past held is one inserted
 // since. It must run before the commit merges or collects anything.
-func visitDeleted(txn *Transaction, before DeleteSet, held StateVector, visit func(DeletedItem) bool) {
+func visitDeleted(txn *Transaction, deleted DeleteSet, held StateVector, visit func(DeletedItem) bool) {
 	var bisected bisectedText
 	if txn.extras != nil {
 		bisected = txn.extras.bisected
@@ -147,9 +148,9 @@ func visitDeleted(txn *Transaction, before DeleteSet, held StateVector, visit fu
 	// The transaction's delete set gains each clock once, as its item is
 	// deleted. Items are deleted whole and merge only in the commit, so each
 	// range starts at an item and ends with one.
-	for _, client := range txn.deleteSet.orderedClients() {
+	for _, client := range deleted.orderedClients() {
 		items, start := txn.doc.store.clients[client], held.Clock(client)
-		ranges := rangesSince(txn.deleteSet.clients[client], before.clients[client])
+		ranges := deleted.clients[client]
 		if len(bisected.chars) > 0 {
 			// The halves of a character can be deleted in either order, and
 			// only a compacted range is sure to hold both.
@@ -272,7 +273,8 @@ func (txn *Transaction) splice(item *Item, offset uint64) Content {
 		}
 		id := ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}
 		at := len(left.Str) - len(replacementChar)
-		b.chars[id] = whole[at : at+utf8.UTFMax]
+		// A substring would keep all of whole, once for each character of it.
+		b.chars[id] = strings.Clone(whole[at : at+utf8.UTFMax])
 		b.order = append(b.order, id)
 	}
 	return right
@@ -381,6 +383,15 @@ func readContent(item *Item) (content any, nested SharedType, values []any) {
 		return value, nil, values
 	}
 	return item.Content, nil, nil
+}
+
+// since is what ds has gained since it was before.
+func (ds DeleteSet) since(before DeleteSet) DeleteSet {
+	gained := DeleteSet{clients: make(map[ClientID][]DeleteRange, len(ds.clients)), order: ds.order}
+	for client, ranges := range ds.clients {
+		gained.clients[client] = rangesSince(ranges, before.clients[client])
+	}
+	return gained
 }
 
 // rangesSince is the part of now, one client's ranges in a delete set, that

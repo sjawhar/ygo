@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -429,4 +431,79 @@ func TestUnit_Doc_SetDeleteOwnersIsOptIn(t *testing.T) {
 	assert.Empty(t, log.last())
 	assert.Empty(t, d.GetText("t").ToString())
 	assert.Equal(t, 1, d.PendingStats().DeleteRanges)
+}
+
+// A page can let very many deletions wait, each a message of its own, and one
+// update can then make all of them ready under the write lock.
+func TestUnit_Doc_SetDeleteOwners_AStepCostsTheSameBesideManyOwners(t *testing.T) {
+	const few, many = 100, 1000
+	for _, shape := range []struct {
+		name string
+		at   func(i int) ID
+	}{
+		{"each of a client of its own", func(i int) ID { return ID{Client: ClientID(10 + i)} }},
+		{"all of one client", func(i int) ID { return ID{Client: 10, Clock: uint64(2 * i)} }},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			perOwner := func(n int) (allocs, bytes float64) {
+				var items []*Item
+				var owners []DeleteOwner
+				ranges := map[ClientID][]DeleteRange{}
+				for i := range n {
+					at := shape.at(i)
+					items = append(items, rootItem(at, "t", nil, NewContentString("x")), rootItem(ID{at.Client, at.Clock + 1}, "t", nil, NewContentString("y")))
+					ranges[at.Client] = append(ranges[at.Client], DeleteRange{at.Clock, 1})
+					owners = append(owners, owned(i, at.Client, ClockRange{at.Clock, 1}))
+				}
+				supply := craftedUpdate(items...)
+				for range 2 { // the first is not counted: it fills what later ones reuse
+					d := New(WithGC(false))
+					text := d.GetText("t")
+					require.NoError(t, ApplyUpdateV1(d, updateDeleting(ranges), "page"))
+					steps := 0
+					d.SetDeleteOwners(func(any) []DeleteOwner { return owners }, nil, func(v *ApplyView, _ DeleteStep) any {
+						v.EachStepItem(func(DeletedItem) bool { steps++; return true })
+						return nil
+					})
+					var err error
+					allocs, bytes = allocated(func() { err = ApplyUpdateV1(d, supply, "load") })
+					require.NoError(t, err)
+					require.Equal(t, n, steps)
+					require.Equal(t, n, text.Len())
+				}
+				return allocs / float64(n), bytes / float64(n)
+			}
+
+			allocs, bytes := perOwner(few)
+			manyAllocs, manyBytes := perOwner(many)
+
+			t.Logf("for each owner: %.0f allocations and %.0f bytes of %d, %.0f and %.0f of %d", allocs, bytes, few, manyAllocs, manyBytes, many)
+			assert.Less(t, manyAllocs, 1.5*allocs)
+			assert.Less(t, manyBytes, 1.5*bytes)
+		})
+	}
+}
+
+// The transaction keeps the character that a split cuts, and a substring would keep
+// the whole text with it.
+func TestUnit_Doc_SetDeleteOwners_ACutCharacterKeepsNoneOfItsText(t *testing.T) {
+	d := New(WithGC(false))
+	d.GetText("t")
+	require.NoError(t, ApplyUpdateV1(d, craftedUpdate(rootItem(ID{Client: 10}, "t", nil, NewContentString(strings.Repeat("\U0001F600", 8)))), "load"))
+	text := d.store.clients[10][0].Content.(*ContentString).Str
+	start := uintptr(unsafe.Pointer(unsafe.StringData(text)))
+	d.SetDeleteOwners(func(any) []DeleteOwner { return nil }, nil, nil)
+	kept := 0
+	d.SetCommitNote(func(txn *Transaction, _ *ApplyView) any {
+		for _, char := range txn.extras.bisected.chars {
+			kept++
+			at := uintptr(unsafe.Pointer(unsafe.StringData(char)))
+			assert.False(t, start <= at && at < start+uintptr(len(text)))
+		}
+		return nil
+	})
+
+	require.NoError(t, ApplyUpdateV1(d, updateDeleting(map[ClientID][]DeleteRange{10: {{Clock: 5, Len: 1}}}), "load"))
+
+	assert.Equal(t, 1, kept)
 }

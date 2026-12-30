@@ -21,7 +21,8 @@ type GuardedLanding struct {
 	Update []byte
 	// Message is the message this landing is of, where the apply check asked
 	// for messages to land one at a time (HeldMessagesError), and nil in a
-	// landing of everything that was ready. It is the reader's own copy.
+	// landing of everything that was ready. Its landings share one, which the
+	// library does not read, so what a reader changes there only readers see.
 	Message      *GuardedMessage
 	parents      map[ID]ID
 	source       *guardedQueue
@@ -61,9 +62,11 @@ func (l *GuardedLanding) attachParkedRoots(pending, group []*Item) {
 // each item by its Yjs client and starting clock; Cause explains the refusal.
 // It wraps ErrApplyCheck and Cause. A page apply is refused whole. A guarded
 // landing of everything that is ready drops these items and their children and
-// is checked again with what is left. A landing of one message
-// (GuardedLanding.Message) drops all that is guarded of the message, with its
-// children, whatever Items names.
+// is checked again with what is left, in the same transaction and for as long as
+// the check refuses something. So Items must name all that the check refuses: one
+// that names a single item at a time runs once for each of them. A landing of one
+// message (GuardedLanding.Message) drops all that is guarded of the message, with
+// its children, whatever Items names.
 type RefusedItemsError struct {
 	Items []ID
 	Cause error
@@ -306,6 +309,14 @@ func (d *Doc) guardsApply(txn *Transaction) bool {
 	return (d.guardedParking || d.landingApply) && txn.applyJournal() != nil && !txn.applyJournal().inDrain()
 }
 
+// endOf is the clock after the last of items, which are one client's in order.
+func endOf(items []*Item) uint64 {
+	if len(items) == 0 {
+		return 0
+	}
+	return clocksIn(items[len(items)-1]).end()
+}
+
 // mergeGuarded computes a replacement before publishing anything. Only
 // clients whose held runs overlap arrivals need content copies; all other
 // structs remain immutable and shared with the journal's saved queue. The
@@ -327,6 +338,7 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 		}
 	}
 	var added []*Item
+	recut := false
 	for c, run := range arrived {
 		held := q.clients[c]
 		// A resend wholly covered by the queue must neither consume another slot
@@ -341,21 +353,27 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 			overlap = overlap || i < len(held) && held[i].ID.Clock < it.ID.Clock+it.Content.Len()
 			fresh = append(fresh, it)
 		}
+		arrived[c], recut = fresh, recut || overlap
 		if len(fresh) == 0 {
 			continue
 		}
-		combined := make([]*Item, 0, len(held)+len(fresh))
-		for _, it := range held {
-			if overlap {
-				copy := *it
-				copy.Content = it.Content.Copy()
-				combined = append(combined, &copy)
-			} else {
-				combined = append(combined, it)
+		var combined []*Item
+		if end := endOf(held); end > 0 && !slices.ContainsFunc(fresh, func(it *Item) bool { return it.ID.Clock < end }) {
+			// A keystroke behind a long queue does not read it.
+			combined = slices.Concat(held, dedupClientStructs(slices.Clone(fresh)))
+		} else {
+			combined = make([]*Item, 0, len(held)+len(fresh))
+			for _, it := range held {
+				if overlap {
+					copy := *it
+					copy.Content = it.Content.Copy()
+					combined = append(combined, &copy)
+				} else {
+					combined = append(combined, it)
+				}
 			}
+			combined = dedupClientStructs(append(combined, fresh...))
 		}
-		combined = append(combined, fresh...)
-		combined = dedupClientStructs(combined)
 		q.count += len(combined) - len(held)
 		q.clients[c] = combined
 		added = append(added, fresh...)
@@ -365,6 +383,7 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 			q.count += len(run) - len(q.clients[c])
 			q.clients[c] = run
 			added = append(added, joined...)
+			recut = true
 		}
 	}
 	if q.count+d.store.pending.heldStructs() > max(d.maxPendingItemsLimit(), d.guardedCount()+d.store.pending.heldStructs()) {
@@ -376,18 +395,31 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 	// This apply may have supplied an older group's predecessor before it
 	// parked another group. Preserve that readiness across the new wait map.
 	q.force = q.force || old.ready(d.store)
-	q.setWait(d.store)
+	if q.force || recut || old == nil || old.wait == nil {
+		q.setWait(d.store)
+		return q, added, nil
+	}
+	// Nothing that old waits for has arrived, so its structs wait for it still.
+	q.wait = maps.Clone(old.wait)
+	for c, fresh := range arrived {
+		q.addWaits(d.store, c, fresh)
+	}
 	return q, added, nil
 }
 
 func (q *guardedQueue) setWait(s *StructStore) {
 	q.wait = make(StateVector)
 	for c, items := range q.clients {
-		q.wait[c] = s.NextClock(c) // also notice an ID supplied by another update
-		for _, it := range items {
-			if c, at, missing := itemFutureDep(it, s); missing {
-				mergePendingMissing(q.wait, c, at)
-			}
+		q.addWaits(s, c, items)
+	}
+}
+
+// addWaits adds to q.wait what items, which are client's, wait for.
+func (q *guardedQueue) addWaits(s *StructStore, client ClientID, items []*Item) {
+	q.wait[client] = s.NextClock(client) // also notice an ID supplied by another update
+	for _, it := range items {
+		if c, at, missing := itemFutureDep(it, s); missing {
+			mergePendingMissing(q.wait, c, at)
 		}
 	}
 }

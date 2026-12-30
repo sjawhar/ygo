@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"sort"
 )
@@ -105,7 +106,7 @@ func (v *ApplyView) EachStepItem(visit func(DeletedItem) bool) {
 	}
 	txn := run.txn
 	if run.applied {
-		visitDeleted(txn, run.since, txn.beforeState, func(item DeletedItem) bool {
+		visitDeleted(txn, run.deleted, txn.beforeState, func(item DeletedItem) bool {
 			item.Content, item.Values = ownContent(item.Content, item.Values)
 			return visit(item)
 		})
@@ -137,7 +138,7 @@ func (v *ApplyView) EachStepItem(visit func(DeletedItem) bool) {
 type deleteStepRun struct {
 	txn     *Transaction
 	group   DeleteSet
-	since   DeleteSet // txn's delete set as the step was applied
+	deleted DeleteSet // what the step deleted, once applied is set
 	applied bool
 }
 
@@ -148,27 +149,23 @@ func (txn *Transaction) applyOwnedDeletes(ds DeleteSet) DeleteSet {
 	if d.deleteOwners == nil || txn.isSpeculative() || !ds.anyHeld(d.store) {
 		return ds.applyToPartial(txn)
 	}
-	for _, owner := range txn.askDeleteOwners() {
-		txn.deleteStep(owner.ID, ds.takeHeld(owner.Ranges, d.store))
+	// The groups are cut before any callback runs, since one owner's callback
+	// could change what the caller holds of the next.
+	owners := txn.askDeleteOwners()
+	groups, listed, rest := ds.splitByOwner(owners, d.store)
+	if !listed && len(txn.stepsSoFar()) == 0 {
+		return ds.applyToPartial(txn)
 	}
-	if len(txn.stepsSoFar()) > 0 {
-		every := make(map[ClientID][]ClockRange, len(ds.clients))
-		for client, ranges := range ds.clients {
-			every[client] = clockRangesOf(ranges)
-		}
-		txn.deleteStep(nil, ds.takeHeld(every, d.store))
+	for i, owner := range owners {
+		txn.deleteStep(owner.ID, groups[i])
 	}
-	return ds.applyToPartial(txn)
+	txn.deleteStep(nil, groups[len(owners)])
+	return rest.applyToPartial(txn)
 }
 
-// askDeleteOwners is the owners in a copy, since the callbacks of one owner's
-// step could change what the caller holds of the next.
 func (txn *Transaction) askDeleteOwners() (owners []DeleteOwner) {
 	defer txn.keepStepPanic()
-	for _, owner := range txn.doc.deleteOwners(txn.Origin) {
-		owners = append(owners, DeleteOwner{ID: owner.ID, Ranges: cloneRanges(owner.Ranges)})
-	}
-	return owners
+	return slices.Clone(txn.doc.deleteOwners(txn.Origin))
 }
 
 // keepStepPanic, deferred around a callback, keeps the first panic for
@@ -198,13 +195,29 @@ func (txn *Transaction) deleteStep(owner any, group DeleteSet) {
 		step.Ranges[client] = clockRangesOf(ranges)
 	}
 	measured := run.call(txn.doc.beforeDeletes, &step)
-	run.since, run.applied = copyDeleteSet(txn.deleteSet), true
-	group.applyToPartial(txn)
+	run.apply()
 	if measured {
 		run.call(txn.doc.afterDeletes, &step)
 	}
 	x := txn.beginExtras()
 	x.deleteSteps = append(x.deleteSteps, step)
+}
+
+// apply deletes the step's clocks. The transaction's delete set can be long, so
+// what the step adds to it is gathered apart rather than found by comparison.
+func (run *deleteStepRun) apply() {
+	txn, before := run.txn, run.txn.deleteSet
+	txn.deleteSet = newOrderedDeleteSet()
+	defer func() {
+		run.deleted, run.applied = txn.deleteSet, true
+		txn.deleteSet = before
+		for _, client := range run.deleted.order {
+			for _, r := range run.deleted.clients[client] {
+				txn.deleteSet.add(ID{Client: client, Clock: r.Clock}, r.Len)
+			}
+		}
+	}()
+	run.group.applyToPartial(txn)
 }
 
 // call runs fn, one callback of step, and keeps its result as the step's Facts.
@@ -235,39 +248,73 @@ func (ds *DeleteSet) anyHeld(store *StructStore) bool {
 	return false
 }
 
-// takeHeld takes out of ds the clocks of ranges that store holds. What it
-// returns is compacted, and so is what it leaves of each client it took from.
-func (ds *DeleteSet) takeHeld(ranges map[ClientID][]ClockRange, store *StructStore) DeleteSet {
-	taken := newOrderedDeleteSet()
-	for client, wanted := range ranges {
-		next := store.NextClock(client)
-		if next == 0 || len(ds.clients[client]) == 0 {
-			continue
-		}
-		waiting := mergeRanges(clockRangesOf(ds.clients[client]))
-		group := intersectRanges(waiting, []ClockRange{{0, next}})
-		group = intersectRanges(group, mergeRanges(clampRanges(wanted)))
-		if len(group) == 0 {
-			continue
-		}
-		left := subtractRanges(waiting, group)
-		taken.clients[client] = deleteRangesOf(group)
-		taken.order = append(taken.order, client)
-		if len(left) > 0 {
-			ds.clients[client] = deleteRangesOf(left)
+// splitByOwner splits ds into the clocks that store holds, for each of owners the
+// ones that it lists first, then those that none lists, and the rest, which store
+// does not hold. listed is whether an owner has any. ds is not changed.
+func (ds *DeleteSet) splitByOwner(owners []DeleteOwner, store *StructStore) (groups []DeleteSet, listed bool, rest DeleteSet) {
+	held := make(map[ClientID][]ClockRange, len(ds.clients))
+	rest = DeleteSet{clients: make(map[ClientID][]DeleteRange)}
+	for _, client := range ds.orderedClients() {
+		ranges := ds.clients[client]
+		known := []ClockRange{{0, store.NextClock(client)}}
+		waiting := mergeRanges(clockRangesOf(ranges))
+		if held[client] = intersectRanges(waiting, known); len(held[client]) > 0 {
+			ranges = deleteRangesOf(subtractRanges(waiting, known))
 		} else {
-			delete(ds.clients, client)
+			delete(held, client)
+		}
+		if len(ranges) > 0 {
+			rest.clients[client] = ranges
+			rest.order = append(rest.order, client)
 		}
 	}
-	if len(taken.order) > 0 {
-		// The order a retry deletes in (retryPendingDs).
-		slices.SortFunc(taken.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
-		ds.order = slices.DeleteFunc(ds.order, func(client ClientID) bool {
-			_, left := ds.clients[client]
-			return !left
-		})
+	lists := make(map[ClientID][]owedAt)
+	for i, owner := range owners {
+		for client, ranges := range owner.Ranges {
+			if len(held[client]) == 0 {
+				continue
+			}
+			for _, r := range ranges {
+				if r = clampRange(r); r.Len > 0 {
+					lists[client] = append(lists[client], owedAt{r, i})
+				}
+			}
+		}
 	}
-	return taken
+	groups = make([]DeleteSet, len(owners)+1)
+	for i := range groups {
+		groups[i] = newDeleteSet()
+	}
+	give := func(i int, client ClientID, from, to uint64) {
+		if from < to {
+			groups[i].clients[client] = append(groups[i].clients[client], DeleteRange{from, to - from})
+			listed = listed || i < len(owners)
+		}
+	}
+	for client, ranges := range held {
+		lists := firstOwners(lists[client])
+		for _, r := range ranges {
+			for len(lists) > 0 && lists[0].end() <= r.Clock {
+				lists = lists[1:]
+			}
+			at := r.Clock
+			for _, o := range lists {
+				if o.Clock >= r.end() {
+					break
+				}
+				start, end := max(o.Clock, at), min(o.end(), r.end())
+				give(len(owners), client, at, start)
+				give(o.part, client, start, end)
+				at = end
+			}
+			give(len(owners), client, at, r.end())
+		}
+	}
+	for i := range groups {
+		// The order a retry deletes in (retryPendingDs).
+		groups[i].order = slices.SortedFunc(maps.Keys(groups[i].clients), func(a, b ClientID) int { return cmp.Compare(b, a) })
+	}
+	return groups, listed, rest
 }
 
 // intersectRanges is the clocks both hold. Both are as mergeRanges returns them.

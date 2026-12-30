@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -350,8 +349,38 @@ func separateMessages(n int) ([]byte, []GuardedMessage) {
 	return craftedUpdate(items...), messages
 }
 
+// besideOne is n messages, each a struct of client 10, and before them one message
+// whose structs each wait for one of theirs. In turn, each of theirs waits for the
+// one before it of that message too, which can then only land a struct at a time.
+func besideOne(inTurn, clients bool) func(int) ([]byte, []GuardedMessage) {
+	return func(n int) ([]byte, []GuardedMessage) {
+		items := []*Item{}
+		messages := []GuardedMessage{{ID: "one", Ranges: make(map[ClientID][]ClockRange)}}
+		of := func(i int) ID {
+			if clients {
+				return ID{Client: ClientID(100_000 + i)}
+			}
+			return ID{Client: 9, Clock: uint64(i)}
+		}
+		origin := ID{Client: 5}
+		for i := range n {
+			id, its := ID{Client: 10, Clock: uint64(i)}, of(i)
+			items = append(items, follows(id, origin, "x"), follows(its, id, "y"))
+			messages = append(messages, messageOf(i, 10, ClockRange{id.Clock, 1}))
+			messages[0].Ranges[its.Client] = append(messages[0].Ranges[its.Client], ClockRange{its.Clock, 1})
+			if origin = id; inTurn {
+				origin = its
+			}
+		}
+		return craftedUpdate(items...), messages
+	}
+}
+
 var manyMessageShapes = []manyMessages{
 	{"typed by one client", typedMessages, false, false},
+	{"beside one that waits for each", besideOne(false, false), false, false},
+	{"beside one that waits for each, of many clients", besideOne(false, true), false, true},
+	{"beside one that waits for each in turn", besideOne(true, false), false, false},
 	{"each after the one before", chainedMessages, false, true},
 	{"listed backwards", backwards(chainedMessages), false, true},
 	{"each refused", separateMessages, true, true},
@@ -388,17 +417,25 @@ func TestUnit_HeldMessagesError_ALandingCostsTheSameBesideManyMessages(t *testin
 	for _, shape := range manyMessageShapes {
 		t.Run(shape.name, func(t *testing.T) {
 			perMessage := func(n int) (allocs, bytes float64) {
-				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-				var before, after runtime.MemStats
 				// The first run is not counted: it fills what later ones reuse.
 				for _, d := range []*Doc{shape.waits(t, n), shape.waits(t, n)} {
-					runtime.ReadMemStats(&before)
-					err := ApplyUpdateV1(d, supply, "load")
-					runtime.ReadMemStats(&after)
+					judge := d.applyCheck
+					d.SetApplyCheck(func(origin any, v *ApplyView) error {
+						if d.guarded != nil && d.guarded.order != nil {
+							waits := 0
+							for _, waiting := range d.guarded.order.waits {
+								waits += len(waiting)
+							}
+							assert.LessOrEqual(t, waits, 4*n)
+						}
+						return judge(origin, v)
+					})
+					var err error
+					allocs, bytes = allocated(func() { err = ApplyUpdateV1(d, supply, "load") })
 					require.NoError(t, err)
 					require.Zero(t, d.PendingStats().Guarded)
 				}
-				return float64(after.Mallocs-before.Mallocs) / float64(n), float64(after.TotalAlloc-before.TotalAlloc) / float64(n)
+				return allocs / float64(n), bytes / float64(n)
 			}
 			allocs, bytes := perMessage(few)
 			manyAllocs, manyBytes := perMessage(many)

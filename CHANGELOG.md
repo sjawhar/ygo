@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Doc.SetGuardedRefusalNote` records guarded refusals under the document lock before another transaction can start.
 - `Doc.SetStagedReplay`, `OwedPart`, `ApplyView.FramePart` and `ApplyView.FrameRest` let a caller preserve original-message ranges when only a prefix fits beside a guarded queue.
 - `PartialApplyError` reports a committed prefix and the ranges still held by the sender; it does not match `ErrPendingCap`.
+- `ErrStagedReads` is its `Err` where messages of one frame wait for each other so often that the document would read them over and over.
 - `Doc.SetGuardedRetry` asks the caller, for each frame that repeats a waiting message with all it depends on, whether to offer the queue once more before the frame, with a progress counter for the caller's retry policy. It asks whether or not the rest of the frame has room.
 
 ### Fixed

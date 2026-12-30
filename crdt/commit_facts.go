@@ -154,7 +154,7 @@ func (f *commitFacts) takeDeletes(txn *Transaction) {
 		return
 	}
 	f.deletesTaken = true
-	visitDeleted(txn, DeleteSet{}, txn.beforeState, func(item DeletedItem) bool {
+	visitDeleted(txn, txn.deleteSet, txn.beforeState, func(item DeletedItem) bool {
 		item.Content = contentHeader(item.Content)
 		f.deleted = append(f.deleted, item)
 		return true

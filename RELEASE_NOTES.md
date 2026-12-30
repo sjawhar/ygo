@@ -2,6 +2,7 @@
 
 Judged applies can inspect every insertion, including content under unopened roots, through `ApplyView.EachInserted`.
 Keyed entries expose all their values through `InsertedItem.Values`, while the existing `Content` field keeps its final-value behavior.
+`Values` is a slice, so two `InsertedItem` values can no longer be compared with `==`, and one can no longer be a map key.
 
 `ApplyView.EachDeleted` reports only content newly deleted by the current judged apply, before garbage collection, and identifies content that the same apply inserted.
 `ApplyView.EachPendingDelete` reports the document's waiting deletion ranges, including during guarded landing.
@@ -37,18 +38,21 @@ The callback's read-only view expires when it returns; `OnGuardedRefused` still 
 The caller supplies `OwedPart` ranges for earlier messages whose senders still hold content.
 The library stores no copy or digest of that sender-held content.
 Each resend is attributed by its ranges, and the caller judges its actual content with the facts of the original message.
+A part that the frame brings nothing of is reported as complete only once the document holds every clock that the part names, also a clock that an earlier part names too.
 `ApplyView.FramePart` and `ApplyView.FrameRest` expose those ranges during the check and commit note, so the caller can refuse a prefix before it commits if its remaining descriptor cannot fit.
 One frame is decoded once, and its commits share the apply's scan and split budgets.
 
 An apply that commits a prefix and leaves a rest returns `PartialApplyError`.
 It reports the remaining struct and deletion ranges and any underlying error or panic.
 It never matches `ErrPendingCap`, whose meaning remains that the apply changed nothing.
+A frame also gets this error where it repeats a waiting message that its landing then refuses for good, or where it brought such a message itself; the error's `Rest` names the message.
+A frame whose messages wait for each other so often that the document would read it over and over stops with `ErrStagedReads` as the error's `Err`, and a resend goes on from there.
 The sender must retain its rest until a later acknowledgement saves it.
 
 A guarded message whose landing check fails stays in the queue, although the document has all that it depends on.
 `Doc.SetGuardedRetry` sets a callback that is asked when a frame repeats such a message, whether the rest of the frame has room, has none or waits already.
 If it answers true, every waiting message that has all it depends on is offered once before the frame is applied, each with its own check and commit.
-The callback receives a counter of transactions that removed content from the guarded queue.
+The callback receives a number that grows whenever something leaves the guarded queue. One transaction can add more than one to it, so only a difference has a meaning.
 Answer true once for each connection and counter value, or each repeat of the frame costs a check.
 It runs under the document lock and must not call document methods.
 If the landing's check panics, so does the apply, and nothing of the frame is applied.

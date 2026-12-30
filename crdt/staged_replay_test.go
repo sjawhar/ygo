@@ -482,6 +482,89 @@ func TestUnit_StagedReplay_AParentCollectedByAnEarlierPart(t *testing.T) {
 	}
 }
 
+// What is left of a frame goes under the root that the document has by then, so a
+// caller that opens the root reads it, and so does one that loads the state.
+func TestUnit_StagedReplay_ARootThatTheFrameNamedFirst(t *testing.T) {
+	x, u := ID{Client: 30}, ID{Client: 30, Clock: 1}
+	// The struct of the new root waits with x for M, so N1 goes before it.
+	frame := resend(nil, follows(x, stagedM, "x"), rootItem(u, "u", nil, NewContentString("rstu")))
+	for _, c := range []struct {
+		name string
+		room func(*testing.T) *stagedRoom
+		// between runs once, after the first commit of the frame.
+		between func(*testing.T, *stagedRoom)
+	}{
+		{"the frame is taken back for a retry", func(t *testing.T) *stagedRoom {
+			r := stalledRoom(t)
+			r.land = nil
+			r.SetGuardedRetry(func(any, uint64) bool { return true })
+			return r
+		}, nil},
+		{"a caller opens the root between two commits", func(t *testing.T) *stagedRoom {
+			r := newStagedRoom(1)
+			require.NoError(t, r.page(waitingM()))
+			return r
+		}, func(_ *testing.T, r *stagedRoom) { r.GetText("u") }},
+		{"half of the struct begins to wait between two commits", func(t *testing.T) *stagedRoom {
+			r := newStagedRoom(2)
+			require.NoError(t, r.page(waitingM()))
+			return r
+		}, func(t *testing.T, r *stagedRoom) {
+			r.GetText("u")
+			require.NoError(t, r.page(craftedUpdate(follows(ID{Client: 30, Clock: 3}, ID{Client: 30, Clock: 2}, "tu"))))
+			require.Equal(t, 2, r.PendingStats().Guarded)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.room(t)
+			var between []string
+			r.OnUpdate(func([]byte, any) {
+				if c.between != nil && between == nil {
+					between = append(between, r.text())
+					c.between(t, r)
+				}
+			})
+
+			require.NoError(t, r.page(frame))
+
+			if c.between != nil {
+				require.Equal(t, []string{"n"}, between)
+			}
+			assert.Equal(t, "nmx", r.text())
+			assert.Equal(t, "rstu", r.GetText("u").ToString())
+			require.NoError(t, r.page(craftedUpdate(follows(ID{Client: 40}, ID{Client: 30, Clock: 4}, "v"))))
+			assert.Equal(t, "rstuv", r.GetText("u").ToString())
+			loaded := New()
+			require.NoError(t, ApplyUpdateV1(loaded, EncodeStateAsUpdateV1(r.Doc, nil), "load"))
+			assert.Equal(t, "rstuv", loaded.GetText("u").ToString())
+			assert.Zero(t, r.PendingStats().Guarded)
+		})
+	}
+}
+
+// A retried frame is charged for the root that it names, as one that goes in at
+// once is.
+func TestUnit_Doc_SetGuardedRetry_ChargesTheNameOfANewRoot(t *testing.T) {
+	root := strings.Repeat("u", 100)
+	frame := resend(nil, rootItem(ID{Client: 30}, root, nil, NewContentString("r")))
+	for _, retry := range []bool{false, true} {
+		r := stalledRoom(t)
+		r.land = nil
+		r.SetMaxPendingItems(2)
+		r.SetGuardedRetry(func(any, uint64) bool { return retry })
+		charged := 0
+		r.SetApplyReport(func(origin any, report ApplyReport) {
+			if origin == "page" {
+				charged = report.Bytes
+			}
+		})
+
+		require.NoError(t, r.page(frame))
+
+		assert.Equal(t, len(root)+1, charged, "retry=%t", retry)
+	}
+}
+
 // A character that starts in a waiting message and ends past it has no message
 // of its own, and half of it would be U+FFFD for good.
 func TestUnit_StagedReplay_RefusesACharacterOnAMessagesBoundary(t *testing.T) {
@@ -1123,7 +1206,6 @@ func TestUnit_ApplyView_AFramesPartEndsWithItsCallback(t *testing.T) {
 }
 
 func TestUnit_PartialApplyError_SaysWhyTheRestIsNotKept(t *testing.T) {
-	require.ErrorContains(t, &PartialApplyError{}, "no room")
 	require.ErrorContains(t, &PartialApplyError{Err: errCheckRefused}, errCheckRefused.Error())
 	require.ErrorContains(t, &PartialApplyError{Err: errCheckRefused, Panic: "boom"}, "boom")
 }
