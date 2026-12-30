@@ -203,6 +203,7 @@ type queueWindow struct {
 // plan merges arrived into p's queue, reading of each arrival client only the
 // queue structs that touch its arrivals and the one before each run of them.
 func (p *pendingUpdate) plan(arrived []mergeRef) mergePlan {
+	p.read()
 	in := slices.Clone(arrived)
 	ao := mergeOrder(in)
 	c := p.structIndex()

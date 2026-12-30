@@ -259,6 +259,8 @@ type guardedQueue struct {
 	// messages is what an apply check asked to land one at a time, for as long
 	// as some of it can (HeldMessagesError).
 	messages []*heldMessage
+	// order is of messages, where the landings of a list have made it.
+	order *messageOrder
 	// budget is the pending-cap check's read-only view, built only if a
 	// later judged apply needs to compare overlapping parked ranges.
 	budget *pendingUpdate
@@ -276,11 +278,7 @@ func (q *guardedQueue) pendingView() *pendingUpdate {
 		return nil
 	}
 	if q.budget == nil {
-		items := make([]*Item, 0, q.count)
-		for _, c := range clientsSorted(q.clients) {
-			items = append(items, q.clients[c]...)
-		}
-		q.budget = &pendingUpdate{items: items}
+		q.budget = &pendingUpdate{unread: q}
 	}
 	return q.budget
 }
@@ -588,20 +586,37 @@ func (d *Doc) landReady() {
 		// The ordinary pending queue drains after it, as an apply of its own
 		// in this transaction (drainAfterLanding).
 		txn.apply.noPendingRetry = true
-		q := d.guarded.withoutHeld(d.store)
-		if q == nil || q.count < d.guarded.count {
-			d.guardedProgress++
+		q := d.guarded
+		if !q.order.current(d.store) {
+			q = d.guarded.withoutHeld(d.store)
+			if q == nil || q.count < d.guarded.count {
+				d.guardedProgress++
+			}
+		}
+		if q != nil {
+			q.force, q.wait = false, nil
 		}
 		refused := false
 		// Each round lands, or takes from q, from its unnamed structs or from
 		// the messages still to be offered, so the rounds end.
 		for {
-			cut := q.forLanding(d.store)
-			message, ready := cut.nextLanding(d.store)
+			order := q.orderOf(d.store)
+			if q != nil {
+				q.order = order
+			}
+			message, ready := q.nextLanding(order, d.store)
 			if ready == nil {
 				break
 			}
-			d.guarded = cut.after(ready)
+			pieces := q
+			if order != nil {
+				pieces = order.pieces
+			}
+			giveBack := q.take(ready, pieces)
+			d.guarded = q
+			if q.count == 0 {
+				d.guarded = nil
+			}
 			txn.boundedApply, txn.refused = &boundedApplyState{scanFrom: txn.scanned}, false
 			origin.Message = message.forOrigin()
 			origin.parents, origin.source, origin.refusedRoots = make(map[ID]ID), ready, nil
@@ -613,15 +628,29 @@ func (d *Doc) landReady() {
 				// a clock it waits for arrives, or it would be for ever.
 				landed := ready.landed(d.store)
 				if landed {
-					d.guarded = q.withoutHeld(d.store)
+					giveBack()
+					q.dropHeld(ready, d.store)
+					d.guarded = q
+					if q.count == 0 {
+						d.guarded = nil
+					}
+					if order != nil {
+						order.landed(message, ready, d.store)
+					}
 					d.guardedProgress++
+				} else {
+					q.order = nil
 				}
+				// What is left waits from here, before the drain: a struct the
+				// drain integrates can complete another group, which then
+				// lands after this commit's observers. A drain of deletions
+				// alone moves no clock, and a list that goes on waits for none.
+				waits := !landed || d.store.retryable()
 				if d.guarded != nil {
-					// What is left waits from here, before the drain: a
-					// struct the drain integrates can complete another group,
-					// which then lands after this commit's observers.
 					d.guarded.force = false
-					d.guarded.setWait(d.store)
+					if waits {
+						d.guarded.setWait(d.store)
+					}
 				}
 				if d.ordinaryPendingReady() {
 					drainAfterLanding(txn)
@@ -630,7 +659,14 @@ func (d *Doc) landReady() {
 					d.guarded.offerHeldAgain()
 					d.guarded.continueList(d.store)
 				}
+				if d.guarded != nil && !waits && !d.guarded.force {
+					d.guarded.setWait(d.store)
+				}
 				return
+			}
+			giveBack()
+			if order != nil {
+				order.appended = d.store.appended
 			}
 			if checkPanicOf(txn) != nil {
 				// The commit raises it, so the next message is another
@@ -638,14 +674,20 @@ func (d *Doc) landReady() {
 				if message != nil {
 					message.failed = true
 				} else {
-					q.messages = nil
+					q.messages, q.order = nil, nil
 				}
 				q.setWait(d.store)
 				q.continueList(d.store)
 				d.guarded = q
 				return
 			}
-			if dropped := cut.refused(err, origin, message, d.store); len(dropped) > 0 {
+			contained := func() *containment {
+				if order != nil {
+					return order.containment(d.store)
+				}
+				return newContainment(pieces, d.store)
+			}
+			if dropped := pieces.refused(err, origin, message, contained); len(dropped) > 0 {
 				ids := make([]ID, 0, len(dropped))
 				for _, it := range dropped {
 					ids = append(ids, ID{Client: it.ID.Client, Clock: max(it.ID.Clock, d.store.NextClock(it.ID.Client))})
@@ -654,23 +696,34 @@ func (d *Doc) landReady() {
 				txn.beginExtras().guardedRefusals = refusals
 				refused = true
 				d.guardedProgress++
-				q = q.withoutParts(dropped).withoutHeld(d.store)
+				q.cutOut(dropped, d.store)
+				if order != nil {
+					order.dropped(dropped, d.store)
+				}
 				q.offerHeldAgain()
+				if q.count == 0 {
+					q = nil
+				}
 				continue
 			}
 			var hold *HeldMessagesError
 			held := errors.As(err, &hold) && hold != nil
 			if message != nil {
-				message.held, message.failed = held, !held
+				if held {
+					order.hold(message)
+				} else {
+					message.failed = true
+				}
 				continue
 			}
 			if !held || !q.claim(hold.Messages, ready) {
 				break
 			}
+			q.order = nil
 		}
 		d.guarded = q
 		if q != nil {
-			q.messages = nil
+			q.messages, q.order = nil, nil
 			q.setWait(d.store)
 		}
 		origin.Message = nil
@@ -692,7 +745,7 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 	}
 	held := make(StateVector, len(q.clients))
 	cursor := make(map[ClientID]int, len(q.clients))
-	waiting := make(map[ClientID]waiterQueue)
+	waiting := make(map[ClientID]waiterQueue[ClientID])
 	work := make([]ClientID, 0, len(q.clients))
 	for c := range q.clients {
 		held[c] = s.NextClock(c)
@@ -704,21 +757,6 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 		}
 		return s.NextClock(c)
 	}
-	blocker := func(it *Item) (ClientID, uint64, bool) {
-		if it.ID.Clock > knownClock(it.ID.Client) {
-			return it.ID.Client, it.ID.Clock, true
-		}
-		if o := it.Origin; o != nil && o.Clock >= knownClock(o.Client) {
-			return o.Client, o.Clock + 1, true
-		}
-		if o := it.OriginRight; o != nil && o.Clock >= knownClock(o.Client) {
-			return o.Client, o.Clock + 1, true
-		}
-		if p := it.parentID; p != nil && it.Parent == nil && p.Clock >= knownClock(p.Client) {
-			return p.Client, p.Clock + 1, true
-		}
-		return 0, 0, false
-	}
 	for len(work) > 0 {
 		c := work[len(work)-1]
 		work = work[:len(work)-1]
@@ -727,12 +765,12 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 		advanced := false
 		for i < len(items) {
 			it := items[i]
-			if dep, need, waits := blocker(it); waits {
+			if dep, need, waits := unmetDep(it, knownClock); waits {
 				// A struct blocked on its own client cannot be unblocked by
 				// advancing another client; register only cross-client waits.
 				if dep != c && need > 0 {
 					wq := waiting[dep]
-					wq.push(waiter{clock: need, client: c})
+					wq.push(waiter[ClientID]{clock: need, of: c})
 					waiting[dep] = wq
 				}
 				break
@@ -749,7 +787,7 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 			now := held[c]
 			for len(wq) > 0 && wq[0].clock <= now {
 				w := wq.pop()
-				work = append(work, w.client)
+				work = append(work, w.of)
 			}
 			if len(wq) == 0 {
 				delete(waiting, c)
@@ -777,6 +815,25 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 		}
 	}
 	return rQ, bQ
+}
+
+// unmetDep is the first clock that it needs and that next, the next clock of
+// each client, does not reach yet: its own client's, its origins' or its
+// parent's.
+func unmetDep(it *Item, next func(ClientID) uint64) (client ClientID, clock uint64, unmet bool) {
+	if it.ID.Clock > next(it.ID.Client) {
+		return it.ID.Client, it.ID.Clock, true
+	}
+	if o := it.Origin; o != nil && o.Clock >= next(o.Client) {
+		return o.Client, o.Clock + 1, true
+	}
+	if o := it.OriginRight; o != nil && o.Clock >= next(o.Client) {
+		return o.Client, o.Clock + 1, true
+	}
+	if p := it.parentID; p != nil && it.Parent == nil && p.Clock >= next(p.Client) {
+		return p.Client, p.Clock + 1, true
+	}
+	return 0, 0, false
 }
 
 // withoutHeld retires even a guarded encoding whose old dependencies are
@@ -810,71 +867,31 @@ func (q *guardedQueue) find(id ID) *Item {
 	return nil
 }
 
-// withContained is the structs of q that ids name and the containment
-// descendants of those structs. Origins inherit a parent's identity; they are
-// not themselves containment edges, so a valid sibling of a refused child is
-// retained.
-func (q *guardedQueue) withContained(ids []ID, parents map[ID]ID, s *StructStore) []*Item {
-	children := make(map[ID][]*Item)
-	memo := make(map[*Item]*ID)
-	for _, items := range q.clients {
-		for _, it := range items {
-			parent, ok := parents[it.ID]
-			if !ok {
-				if p := guardedParent(it, q, s, memo); p != nil {
-					parent, ok = *p, true
-				}
-			}
-			if ok {
-				if p := q.find(parent); p != nil {
-					children[p.ID] = append(children[p.ID], it)
-				}
-			}
-		}
-	}
-	found := make(map[ID]bool)
-	var queue []*Item
-	for _, id := range ids {
-		if it := q.find(id); it != nil && !found[it.ID] {
-			found[it.ID] = true
-			queue = append(queue, it)
-		}
-	}
-	for at := 0; at < len(queue); at++ {
-		for _, it := range children[queue[at].ID] {
-			if !found[it.ID] {
-				found[it.ID] = true
-				queue = append(queue, it)
-			}
-		}
-	}
-	return queue
-}
-
-// withoutParts is q without parts, structs of a cut of q (cutAt). A struct
-// that only some of parts are of is cut, and the rest of it kept.
-func (q *guardedQueue) withoutParts(parts []*Item) *guardedQueue {
+// cutOut takes parts, whole structs of q or of its pieces (messageOrder), out
+// of q. A struct that only some of parts are of is cut, and the rest of it kept
+// but for what s holds.
+func (q *guardedQueue) cutOut(parts []*Item, s *StructStore) {
 	edges := make(map[ClientID][]uint64)
 	gone := make(map[ID]bool, len(parts))
 	for _, it := range parts {
 		edges[it.ID.Client] = append(edges[it.ID.Client], it.ID.Clock, it.ID.Clock+it.Content.Len())
 		gone[it.ID] = true
 	}
-	left := q.cutAt(edges)
-	for client := range edges {
-		before := len(left.clients[client])
-		kept := slices.DeleteFunc(left.clients[client], func(it *Item) bool { return gone[it.ID] })
-		left.count -= before - len(kept)
-		if len(kept) == 0 {
-			delete(left.clients, client)
+	for client, at := range edges {
+		slices.Sort(at)
+		items := q.clients[client]
+		from := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock+items[i].Content.Len() > at[0] })
+		to := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= at[len(at)-1] })
+		next := s.NextClock(client)
+		kept := slices.DeleteFunc(cutItems(items[from:to], at), func(it *Item) bool {
+			return gone[it.ID] || it.ID.Clock+it.Content.Len() <= next
+		})
+		if from == 0 && len(kept) == 0 {
+			q.set(client, items[to:])
 		} else {
-			left.clients[client] = kept
+			q.set(client, slices.Concat(items[:from], kept, items[to:]))
 		}
 	}
-	if left.count == 0 {
-		return nil
-	}
-	return left
 }
 
 func guardedParent(it *Item, q *guardedQueue, s *StructStore, memo map[*Item]*ID) *ID {

@@ -64,6 +64,11 @@ type heldMessage struct {
 	// held lasts until another message lands or is refused, and failed as long
 	// as the list.
 	held, failed bool
+	// at, turn and lands are the messageOrder's: its place in the list, how
+	// often it was placed, and where it is offered, nil while none of it can
+	// land.
+	at, turn int
+	lands    *waiterQueue[messageTurn]
 }
 
 func (m GuardedMessage) clone() GuardedMessage {
@@ -169,29 +174,6 @@ func (q *guardedQueue) overlaps(client ClientID, clocks []ClockRange) bool {
 	return false
 }
 
-// forLanding is q without what s holds, cut where its messages begin and end,
-// so that each struct is one message's or no message's.
-func (q *guardedQueue) forLanding(s *StructStore) *guardedQueue {
-	if q == nil {
-		return nil
-	}
-	if len(q.messages) == 0 {
-		return q.withoutHeld(s)
-	}
-	edges := make(map[ClientID][]uint64, len(q.clients))
-	for client := range q.clients {
-		edges[client] = []uint64{s.NextClock(client)}
-	}
-	for _, m := range q.messages {
-		for client, clocks := range m.clocks {
-			for _, r := range clocks {
-				edges[client] = append(edges[client], r.Clock, r.Clock+r.Len)
-			}
-		}
-	}
-	return q.cutAt(edges).withoutHeld(s)
-}
-
 // cutAt is q with each struct cut at the clocks of edges that are inside it. It
 // changes no struct of q.
 func (q *guardedQueue) cutAt(edges map[ClientID][]uint64) *guardedQueue {
@@ -233,28 +215,25 @@ func cutItems(items []*Item, edges []uint64) []*Item {
 	return cut
 }
 
+func (q *guardedQueue) orderOf(s *StructStore) *messageOrder {
+	switch {
+	case q == nil || len(q.messages) == 0:
+		return nil
+	case q.order.current(s):
+		return q.order
+	}
+	return newMessageOrder(q, s)
+}
+
 // nextLanding is what of q lands next, and the message it is of, nil for what
-// no message names. ready is nil when nothing can land. q is as forLanding
-// returns it.
-func (q *guardedQueue) nextLanding(s *StructStore) (message *heldMessage, ready *guardedQueue) {
-	if q == nil {
-		return nil, nil
+// no message names. ready is nil when nothing can land. order is q's.
+func (q *guardedQueue) nextLanding(order *messageOrder, s *StructStore) (message *heldMessage, ready *guardedQueue) {
+	if order == nil {
+		ready, _ = q.partitionReady(s)
+		return nil, ready
 	}
-	for _, m := range q.messages {
-		if m.held || m.failed {
-			continue
-		}
-		part, blocked := q.named(m).partitionReady(s)
-		if part != nil && blocked == nil {
-			return m, part
-		}
-		if ready == nil {
-			message, ready = m, part
-		}
-	}
-	if ready == nil {
-		message = nil
-		ready, _ = q.unnamed().partitionReady(s)
+	if message, ready = order.next(s); ready == nil {
+		ready, _ = order.pieces.unnamed(q.claimedClocks()).partitionReady(s)
 	}
 	return message, ready
 }
@@ -276,12 +255,8 @@ func (q *guardedQueue) named(m *heldMessage) *guardedQueue {
 	return named
 }
 
-// unnamed is the structs of q that no message holds.
-func (q *guardedQueue) unnamed() *guardedQueue {
-	if len(q.messages) == 0 {
-		return q
-	}
-	taken := q.claimedClocks()
+// unnamed is the structs of q outside taken, the clocks that messages hold.
+func (q *guardedQueue) unnamed(taken map[ClientID][]ClockRange) *guardedQueue {
 	unnamed := &guardedQueue{clients: make(map[ClientID][]*Item)}
 	for client, items := range q.clients {
 		at := 0
@@ -298,21 +273,37 @@ func (q *guardedQueue) unnamed() *guardedQueue {
 	return unnamed
 }
 
-// after is q without ready, which holds the first structs of each of its
-// clients in q: a struct can land only after its client's earlier clocks.
-func (q *guardedQueue) after(ready *guardedQueue) *guardedQueue {
-	if q.count == ready.count {
-		return nil
-	}
-	rest := &guardedQueue{clients: maps.Clone(q.clients), count: q.count - ready.count, messages: q.messages}
+// take takes ready, the first of pieces' structs of each of its clients, out of
+// q for a landing to try, and returns what gives q its own structs back.
+func (q *guardedQueue) take(ready, pieces *guardedQueue) (giveBack func()) {
+	taken := make(map[ClientID][]*Item, len(ready.clients))
 	for client, landing := range ready.clients {
-		if items := q.clients[client]; len(items) > len(landing) {
-			rest.clients[client] = items[len(landing):]
-		} else {
-			delete(rest.clients, client)
+		taken[client] = q.clients[client]
+		q.set(client, pieces.clients[client][len(landing):])
+	}
+	return func() {
+		for client, items := range taken {
+			q.set(client, items)
 		}
 	}
-	return rest
+}
+
+func (q *guardedQueue) set(client ClientID, items []*Item) {
+	q.count += len(items) - len(q.clients[client])
+	q.budget = nil
+	if len(items) == 0 {
+		delete(q.clients, client)
+	} else {
+		q.clients[client] = items
+	}
+}
+
+// dropHeld takes what s now holds of ready's clients out of q.
+func (q *guardedQueue) dropHeld(ready *guardedQueue, s *StructStore) {
+	for client := range ready.clients {
+		items, next := q.clients[client], s.NextClock(client)
+		q.set(client, items[sort.Search(len(items), func(i int) bool { return items[i].ID.Clock+items[i].Content.Len() > next }):])
+	}
 }
 
 // landed reports whether s holds every struct of q.
@@ -329,7 +320,7 @@ func (q *guardedQueue) landed(s *StructStore) bool {
 // refused is the structs of q that err refuses, and those they contain: all of
 // message, or the items that err or a parked struct's roots name. It is none
 // where err refuses nothing.
-func (q *guardedQueue) refused(err error, landing *GuardedLanding, message *heldMessage, s *StructStore) []*Item {
+func (q *guardedQueue) refused(err error, landing *GuardedLanding, message *heldMessage, contained func() *containment) []*Item {
 	ids := landing.refusedRoots
 	if len(ids) == 0 {
 		var refusal *RefusedItemsError
@@ -346,12 +337,16 @@ func (q *guardedQueue) refused(err error, landing *GuardedLanding, message *held
 			}
 		}
 	}
-	return q.withContained(ids, landing.parents, s)
+	return contained().of(ids, landing.parents)
 }
 
 // offerHeldAgain ends the hold of every message, for a list that has moved on.
 func (q *guardedQueue) offerHeldAgain() {
 	if q == nil {
+		return
+	}
+	if q.order != nil {
+		q.order.offerHeldAgain()
 		return
 	}
 	for _, m := range q.messages {
@@ -365,9 +360,9 @@ func (q *guardedQueue) continueList(s *StructStore) {
 	if q == nil || len(q.messages) == 0 {
 		return
 	}
-	if _, ready := q.forLanding(s).nextLanding(s); ready != nil {
+	if _, ready := q.nextLanding(q.orderOf(s), s); ready != nil {
 		q.force = true
 	} else {
-		q.messages = nil
+		q.messages, q.order = nil, nil
 	}
 }

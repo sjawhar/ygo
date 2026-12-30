@@ -7,6 +7,9 @@ import "sort"
 // This structure enables O(log n) lookup by ID via binary search and O(1) append.
 type StructStore struct {
 	clients map[ClientID][]*Item
+	// appended counts every Append, those that a rollback takes back included,
+	// so a store with the same count has the same clocks (messageOrder).
+	appended uint64
 
 	// pending holds items whose Origin / OriginRight / Parent references
 	// clocks not yet integrated, and items that form a same-client clock
@@ -112,6 +115,9 @@ func (h pendingMoveHeap) heapify() {
 // park time. A retry is worth attempting when the store's current
 // clock for any client in `missing` has advanced past its recorded value.
 type pendingUpdate struct {
+	// unread is the guarded queue that this is a view of, until something reads
+	// its structs: most applies only ask how many it holds.
+	unread *guardedQueue
 	// items are appended, or emptied in place (nil) when a merge drops them,
 	// so a transaction can record its park as a view of this queue.
 	items   []*Item
@@ -139,6 +145,7 @@ func newStructStore() *StructStore {
 // Append adds item to the store. Items must be appended in Clock order per client.
 func (s *StructStore) Append(item *Item) {
 	s.clients[item.ID.Client] = append(s.clients[item.ID.Client], item)
+	s.appended++
 	s.noteAppend(item)
 }
 

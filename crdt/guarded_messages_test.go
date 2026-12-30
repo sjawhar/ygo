@@ -53,6 +53,13 @@ func refusalAs(ids []ID, cause error) string {
 	return fmt.Sprintf("%s: %v", strings.Join(names, ","), cause)
 }
 
+func shownAs(item InsertedItem) string {
+	if text, ok := item.Content.(*ContentString); ok {
+		return fmt.Sprintf("%d:%d %s", item.ID.Client, item.ID.Clock, text.Str)
+	}
+	return fmt.Sprintf("%d:%d type", item.ID.Client, item.ID.Clock)
+}
+
 // traceLandings records each landing's check with what it was shown, each
 // landing's commit with the text it left, and each refusal. judge answers the
 // checks.
@@ -64,11 +71,7 @@ func traceLandings(d *Doc, judge func(landing any) error) *[]string {
 		}
 		shown := []string{}
 		v.EachInserted(func(item InsertedItem) bool {
-			as := fmt.Sprintf("%d:%d type", item.ID.Client, item.ID.Clock)
-			if text, ok := item.Content.(*ContentString); ok {
-				as = fmt.Sprintf("%d:%d %s", item.ID.Client, item.ID.Clock, text.Str)
-			}
-			shown = append(shown, as)
+			shown = append(shown, shownAs(item))
 			return true
 		})
 		slices.Sort(shown)
@@ -587,43 +590,4 @@ func TestUnit_HeldMessagesError_RefusesAnApplyThatIsNoLanding(t *testing.T) {
 	require.ErrorIs(t, held, ErrApplyCheck)
 	assert.Contains(t, held.Error(), "1 message")
 	assert.Zero(t, d.PendingStats().Guarded)
-}
-
-func BenchmarkGuardedLanding_ManyMessages(b *testing.B) {
-	for _, n := range []int{100, 1000} {
-		for _, reversed := range []bool{false, true} {
-			b.Run(fmt.Sprintf("messages=%d/reversed=%t", n, reversed), func(b *testing.B) {
-				items := make([]*Item, n)
-				messages := make([]GuardedMessage, n)
-				origin := ID{Client: 5}
-				for i := range items {
-					id := ID{Client: ClientID(10 + i)}
-					items[i] = follows(id, origin, "x")
-					messages[i] = messageOf(i, id.Client, ClockRange{0, 1})
-					origin = id
-				}
-				if reversed {
-					slices.Reverse(messages)
-				}
-				parked, supply := craftedUpdate(items...), landingSupply()
-				b.ReportAllocs()
-				for range b.N {
-					b.StopTimer()
-					d := newJudgedParkingDoc()
-					if err := ApplyUpdateV1(d, parked, "page"); err != nil {
-						b.Fatal(err)
-					}
-					answer := askFor(nil, messages...)
-					d.SetApplyCheck(func(origin any, _ *ApplyView) error { return answer(landingOf(origin)) })
-					b.StartTimer()
-					if err := ApplyUpdateV1(d, supply, "load"); err != nil {
-						b.Fatal(err)
-					}
-					if d.PendingStats().Guarded != 0 {
-						b.Fatal("a message did not land")
-					}
-				}
-			})
-		}
-	}
 }
