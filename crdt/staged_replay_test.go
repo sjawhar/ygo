@@ -211,7 +211,8 @@ func TestUnit_Doc_SetStagedReplay_NilAppliesAFrameWhole(t *testing.T) {
 }
 
 // N1 stands whatever becomes of M, and the caller is told what the document does
-// not keep. The frame is tried no further where M does not land.
+// not keep. The frame is tried no further where M goes on waiting. A refusal gives M's
+// place to N2.
 func TestUnit_StagedReplay_ALandingThatDoesNotStandLeavesAPartialApply(t *testing.T) {
 	errPanic := errors.New("the landing's check panics")
 	restN2 := map[ClientID][]ClockRange{10: {{1, 2}}}
@@ -220,16 +221,17 @@ func TestUnit_StagedReplay_ALandingThatDoesNotStandLeavesAPartialApply(t *testin
 		land     func(any) error
 		rest     map[ClientID][]ClockRange
 		panicked any
-		guarded  int
+		owed     string
+		more     []string
 	}{
-		{"fails", func(any) error { return errCheckRefused }, restN2, nil, 1},
+		{"fails", func(any) error { return errCheckRefused }, restN2, nil, " 10:1+2", nil},
 		{"held", func(any) error {
 			return &HeldMessagesError{Messages: []GuardedMessage{messageOf("M", 20, ClockRange{0, 1})}}
-		}, restN2, nil, 1},
-		{"panics", func(any) error { panic(errPanic) }, restN2, errPanic, 1},
+		}, restN2, nil, " 10:1+2", nil},
+		{"panics", func(any) error { panic(errPanic) }, restN2, errPanic, " 10:1+2", nil},
 		{"refused", func(any) error {
 			return &RefusedItemsError{Items: []ID{stagedM}, Cause: errCheckRefused}
-		}, map[ClientID][]ClockRange{10: {{1, 2}}, 20: {{0, 1}}}, nil, 0},
+		}, map[ClientID][]ClockRange{20: {{0, 1}}}, nil, "", []string{`note <nil>#1 "n" owes guards 10:1+2`}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newStagedRoom(1)
@@ -243,14 +245,17 @@ func TestUnit_StagedReplay_ALandingThatDoesNotStandLeavesAPartialApply(t *testin
 			assert.Empty(t, partial.Deletes)
 			require.NoError(t, partial.Err)
 			assert.Equal(t, c.panicked, partial.Panic)
-			assert.Equal(t, []string{`check <nil>#0 "n" left=1+0`, `note <nil>#0 "n" owes 10:1+2`},
+			assert.Equal(t, append([]string{`check <nil>#0 "n" left=1+0`, `note <nil>#0 "n" owes 10:1+2`}, c.more...),
 				slices.DeleteFunc(r.taken(), func(line string) bool {
 					return line == `check landing rest "nm" frame=false` || line == `check landing M "nm" frame=false`
 				}))
 			assert.Equal(t, "n", r.text())
-			require.Len(t, r.owed, 1)
-			assert.Equal(t, " 10:1+2", owedAs(r.owed[0]))
-			assert.Equal(t, c.guarded, r.PendingStats().Guarded)
+			owed := ""
+			for _, part := range r.owed {
+				owed += owedAs(part)
+			}
+			assert.Equal(t, c.owed, owed)
+			assert.Equal(t, 1, r.PendingStats().Guarded)
 			assert.LessOrEqual(t, r.guarded, 1)
 		})
 	}

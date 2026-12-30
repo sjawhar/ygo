@@ -208,7 +208,8 @@ func cutItems(items []*Item, edges []uint64) []*Item {
 			at++
 		}
 		end := it.ID.Clock + it.Content.Len()
-		if at < len(edges) && edges[at] < end {
+		cuts := at < len(edges) && edges[at] < end
+		if cuts {
 			part := *it
 			part.Content = it.Content.Copy()
 			it = &part
@@ -219,6 +220,9 @@ func cutItems(items []*Item, edges []uint64) []*Item {
 				cut = append(cut, it)
 				it = right
 			}
+		}
+		if cuts {
+			it.Content = it.Content.Copy() // the last piece would keep all of the array alive
 		}
 		cut = append(cut, it)
 	}

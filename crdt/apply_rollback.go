@@ -245,7 +245,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.budget = d.callApplyBudget(txn.Origin)
 	}
 	if d.allowedRoots != nil {
-		j.tally.roots = d.callAllowedRoots(txn.Origin)
+		j.tally.roots = slices.Clone(d.callAllowedRoots(txn.Origin)) // a struct that parks keeps them
 		// The names the document holds are resolved to their types once,
 		// here, so each item the apply integrates or deletes is checked by
 		// walking up to its root and looking it up (checkItemRoot). A name

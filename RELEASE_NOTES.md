@@ -45,7 +45,10 @@ One frame is decoded once, and its commits share the apply's scan and split budg
 An apply that commits a prefix and leaves a rest returns `PartialApplyError`.
 It reports the remaining struct and deletion ranges and any underlying error or panic.
 It never matches `ErrPendingCap`, whose meaning remains that the apply changed nothing.
-A frame also gets this error where it repeats a waiting message that its landing then refuses for good, or where it brought such a message itself; the error's `Rest` names the message.
+When the apply returns, each struct and each deletion that the frame brought is in one place: the document has it or keeps it waiting, or the error names it.
+So a frame also gets this error where a landing refuses for good what the frame brought or repeats, also where another connection had it wait after the frame arrived; the error's `Rest` names it.
+What the frame committed is in the update that `ApplyUpdateV1Held` returns with the error, for the relay to the other peers.
+A message that only waits can take the queue's last place from one that has more to bring, and each resend of that frame then leaves a rest until what the message waits for arrives.
 A frame whose messages wait for each other so often that the document would read it over and over stops with `ErrStagedReads` as the error's `Err`, and a resend goes on from there.
 The sender must retain its rest until a later acknowledgement saves it.
 

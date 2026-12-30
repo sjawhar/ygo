@@ -248,6 +248,73 @@ func (ds *DeleteSet) anyHeld(store *StructStore) bool {
 	return false
 }
 
+// listedClocks is clocks that one of several owners lists, by the owner's place among
+// them.
+type listedClocks struct {
+	ClockRange
+	owner int
+}
+
+// firstOwners is listed in order and without overlaps. A clock that several owners
+// list is the first one's.
+func firstOwners(listed []listedClocks) []listedClocks {
+	slices.SortFunc(listed, func(a, b listedClocks) int {
+		return cmp.Or(cmp.Compare(a.Clock, b.Clock), cmp.Compare(a.owner, b.owner))
+	})
+	owned := make([]listedClocks, 0, len(listed))
+	var open waiterQueue[ClockRange] // what starts at or before at, the first owner on top
+	at := uint64(0)
+	for next := 0; ; {
+		for len(open) > 0 && open[0].of.end() <= at {
+			open.pop()
+		}
+		if len(open) == 0 {
+			if next == len(listed) {
+				return owned
+			}
+			at = listed[next].Clock
+		}
+		for ; next < len(listed) && listed[next].Clock <= at; next++ {
+			open.push(waiter[ClockRange]{uint64(listed[next].owner), listed[next].ClockRange})
+		}
+		owner, end := int(open[0].clock), open[0].of.end()
+		if next < len(listed) {
+			end = min(end, listed[next].Clock)
+		}
+		if n := len(owned); n > 0 && owned[n-1].owner == owner && owned[n-1].end() == at {
+			owned[n-1].Len += end - at
+		} else {
+			owned = append(owned, listedClocks{ClockRange{at, end - at}, owner})
+		}
+		at = end
+	}
+}
+
+// eachOwned gives the clocks of r in order, cut where their owner changes, those that
+// none of owners has to nobody. owners is firstOwners' or what the last call returned,
+// and r starts behind that call's.
+func eachOwned(r ClockRange, owners []listedClocks, nobody int, give func(owner int, clocks ClockRange)) []listedClocks {
+	for len(owners) > 0 && owners[0].end() <= r.Clock {
+		owners = owners[1:]
+	}
+	at := r.Clock
+	for _, o := range owners {
+		if o.Clock >= r.end() {
+			break
+		}
+		start, end := max(o.Clock, at), min(o.end(), r.end())
+		if at < start {
+			give(nobody, ClockRange{at, start - at})
+		}
+		give(o.owner, ClockRange{start, end - start})
+		at = end
+	}
+	if at < r.end() {
+		give(nobody, ClockRange{at, r.end() - at})
+	}
+	return owners
+}
+
 // splitByOwner splits ds into the clocks that store holds, for each of owners the
 // ones that it lists first, then those that none lists, and the rest, which store
 // does not hold. listed is whether an owner has any. ds is not changed.
@@ -268,7 +335,7 @@ func (ds *DeleteSet) splitByOwner(owners []DeleteOwner, store *StructStore) (gro
 			rest.order = append(rest.order, client)
 		}
 	}
-	lists := make(map[ClientID][]owedAt)
+	lists := make(map[ClientID][]listedClocks)
 	for i, owner := range owners {
 		for client, ranges := range owner.Ranges {
 			if len(held[client]) == 0 {
@@ -276,7 +343,7 @@ func (ds *DeleteSet) splitByOwner(owners []DeleteOwner, store *StructStore) (gro
 			}
 			for _, r := range ranges {
 				if r = clampRange(r); r.Len > 0 {
-					lists[client] = append(lists[client], owedAt{r, i})
+					lists[client] = append(lists[client], listedClocks{r, i})
 				}
 			}
 		}
@@ -285,29 +352,13 @@ func (ds *DeleteSet) splitByOwner(owners []DeleteOwner, store *StructStore) (gro
 	for i := range groups {
 		groups[i] = newDeleteSet()
 	}
-	give := func(i int, client ClientID, from, to uint64) {
-		if from < to {
-			groups[i].clients[client] = append(groups[i].clients[client], DeleteRange{from, to - from})
-			listed = listed || i < len(owners)
-		}
-	}
 	for client, ranges := range held {
 		lists := firstOwners(lists[client])
 		for _, r := range ranges {
-			for len(lists) > 0 && lists[0].end() <= r.Clock {
-				lists = lists[1:]
-			}
-			at := r.Clock
-			for _, o := range lists {
-				if o.Clock >= r.end() {
-					break
-				}
-				start, end := max(o.Clock, at), min(o.end(), r.end())
-				give(len(owners), client, at, start)
-				give(o.part, client, start, end)
-				at = end
-			}
-			give(len(owners), client, at, r.end())
+			lists = eachOwned(r, lists, len(owners), func(i int, clocks ClockRange) {
+				groups[i].clients[client] = append(groups[i].clients[client], DeleteRange(clocks))
+				listed = listed || i < len(owners)
+			})
 		}
 	}
 	for i := range groups {

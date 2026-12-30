@@ -99,12 +99,29 @@ func mergeRanges(ranges []ClockRange) []ClockRange {
 // document. The right half inherits its parent through the left half's ID.
 func splitCutItem(item *Item, offset uint64) *Item {
 	right := *item
-	right.Content = item.Content.Splice(offset)
+	right.Content = spliceDecoded(item.Content, offset)
 	right.ID.Clock += offset
 	if !item.isGCOrphan() {
 		right.Origin = &ID{Client: item.ID.Client, Clock: right.ID.Clock - 1}
 	}
 	return &right
+}
+
+// spliceDecoded is c.Splice(offset) at the cost of what is before offset. Splice
+// copies the values behind it, so an array that is cut at each of its values would be
+// copied as often as it is long. The right half keeps the array that was cut alive.
+func spliceDecoded(c Content, offset uint64) Content {
+	switch c := c.(type) {
+	case *ContentAny:
+		right := &ContentAny{c.Vals[offset:]}
+		c.Vals = slices.Clone(c.Vals[:offset])
+		return right
+	case *ContentJSON:
+		right := &ContentJSON{c.Vals[offset:]}
+		c.Vals = slices.Clone(c.Vals[:offset])
+		return right
+	}
+	return c.Splice(offset)
 }
 
 // encodeCutStoreV1 also writes leading and trailing skips. The ordinary merge

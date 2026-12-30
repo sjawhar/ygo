@@ -50,12 +50,24 @@ const (
 // Where the frame's own structs that must wait have no room, what can go is
 // applied, checked and committed alone. The observers of that commit run, and
 // what it made ready lands, each message with its own check. Then the rest is
-// tried again, for as long as a clock that it waits for has arrived. This is only
+// tried again, for as long as a clock that it waits for has arrived, it has come to
+// have room, or it continues what waits by then. This is only
 // for a rest that waits for what the frame repeats. The document's cap is read
 // first as if the frame's repeats were applied, and any other frame that has no
 // room is refused with ErrPendingCap and changes nothing, as it is without this
 // setting. So is one whose first part would change nothing, unless
 // SetGuardedRetry makes room for it.
+//
+// When the apply returns, each struct and each deletion of the frame is in one
+// place: the document has it or keeps it waiting, or the PartialApplyError names
+// it. The apply returns nil only where the error would name nothing, also where the
+// document refused for good what the frame repeats, or what began to wait after it
+// arrived. What a frame committed is in the update that ApplyUpdateV1Held returns
+// with the error.
+//
+// A part takes its room in the order of the parts. So a part that only waits can
+// take the last place from one that has more to bring, and then a frame that would
+// fit whole leaves a rest, as each resend of it does until what it waits for arrives.
 //
 // Where a rest is left, the apply returns a PartialApplyError. The check of the
 // part is told how much is left (ApplyView.FramePart, ApplyView.FrameRest). A
@@ -209,8 +221,7 @@ type PartialApplyError struct {
 	// Rest is the struct clocks of the frame that the document does not keep, with
 	// those of a message that waited and was refused as it landed.
 	Rest map[ClientID][]ClockRange
-	// Deletes is the clocks whose deletion it does not keep. Some can be deleted
-	// already.
+	// Deletes is the clocks whose deletion it does not keep.
 	Deletes map[ClientID][]ClockRange
 	// Err is why the call stopped: the error of the part that was refused,
 	// ErrStagedReads, or one that wraps ErrApplyCheckDrain where a drain was
@@ -255,15 +266,16 @@ type stagedFrame struct {
 	given []OwedPart
 	parts []*stagedPart
 	// queued is the clocks of the frame that waited in the guarded queue when it
-	// arrived. They stay their own message's, also once a landing refuses them.
+	// arrived.
 	queued map[ClientID][]ClockRange
-	// parked is the clocks of the frame that its commits had wait, in no order.
-	parked map[ClientID][]ClockRange
 
 	// structs is the clocks of each struct as the sender wrote it, nil until a
 	// transaction has decoded the frame. carried is structs with those that follow
 	// each other joined, and repeats those of structs that overlap the guarded queue.
 	structs, carried, repeats map[ClientID][]ClockRange
+	// deletes is the clocks that the frame deletes. With carried it is all that the
+	// frame brought, and missing reads both.
+	deletes map[ClientID][]ClockRange
 	// shared and sharedDeletes are the pieces of the structs and of the deletions
 	// that more than one part has some of, in order.
 	shared, sharedDeletes map[ClientID][]stagedPiece
@@ -344,8 +356,6 @@ type stagedPlan struct {
 	// behindHeld is whether a struct that the document holds, and that waits all the
 	// same, holds back others of the part. The part's next look leaves it out.
 	behindHeld bool
-	// live is whether deletes deletes something.
-	live bool
 	// goes is whether the plan commits something. settles is whether it only
 	// tells the caller that the document has come to hold what the part was owed.
 	goes, settles bool
@@ -397,7 +407,7 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 		panicked, err := f.attempt(d, origin, options, apply)
 		stands := err == nil || errors.Is(err, ErrApplyCheckDrain)
 		switch {
-		case panicked != nil && (f.commits == 0 || !f.incomplete() && len(f.refused(d)) == 0):
+		case panicked != nil && (f.commits == 0 || !f.incomplete() && f.ends(d, nil) == nil):
 			panic(panicked)
 		case panicked != nil:
 			return f.partial(d, nil, panicked)
@@ -406,22 +416,19 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 		case !stands && f.commits == 0:
 			return err
 		case !stands && errors.Is(err, ErrPendingCap) && !errors.Is(err, ErrApplyCheck):
-			return f.partial(d, drain, nil)
+			return f.ends(d, drain)
 		case !stands:
 			return f.partial(d, err, nil)
 		case f.now == nil && f.structs != nil && f.commits == 0:
 			return ErrPendingCap
 		case f.now == nil && f.structs != nil:
-			return f.partial(d, drain, nil)
+			return f.ends(d, drain)
 		}
 		if drain == nil {
 			drain = err
 		}
-		switch {
-		case !f.incomplete() && len(f.refused(d)) == 0:
-			return drain
-		case !f.goesOn(d):
-			return f.partial(d, drain, nil)
+		if f.structs == nil || !f.goesOn(d) {
+			return f.ends(d, drain)
 		}
 	}
 }
@@ -454,7 +461,7 @@ func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply fu
 			f.decoded = f.tally.decoded
 			d.guarded.force = true
 		}
-		if f.relays && (err != nil || f.commits > 1 || f.incomplete() || len(f.queued) > 0) {
+		if f.relays && (err != nil || f.commits > 1 || f.incomplete() || len(f.given) > 0 || !f.stored(d.store)) {
 			txn.landed = &piece
 		}
 	}, origin)
@@ -486,6 +493,17 @@ func (f *stagedFrame) incomplete() bool {
 	return len(f.lacking)+len(f.due)+len(f.settling) > 0 || f.now != nil && !f.now.done && (f.now.goes || f.now.settles)
 }
 
+// stored reports whether s has every struct of the frame. Nothing refuses it then,
+// so the commit that brought the last of it needs no relay of its own.
+func (f *stagedFrame) stored(s *StructStore) bool {
+	for client, clocks := range f.carried {
+		if n := len(clocks); n > 0 && clocks[n-1].end() > s.NextClock(client) {
+			return false
+		}
+	}
+	return true
+}
+
 // goesOn reports whether another transaction can apply more of the frame.
 func (f *stagedFrame) goesOn(d *Doc) bool {
 	d.mu.RLock()
@@ -494,39 +512,16 @@ func (f *stagedFrame) goesOn(d *Doc) bool {
 	if len(f.due)+len(f.settling) > 0 {
 		return true
 	}
-	// The last transaction had room for this part and chose another.
+	// The last transaction had room for this part and chose another, or its drain or
+	// a landing has made room.
+	f.room, f.deleteRoom = d.parkingRoom()
 	at, vain := f.needs.first(f.room, f.deleteRoom)
 	f.reads -= vain
 	if at >= 0 {
 		return true
 	}
-	// The landing that completed an owed part can have left room for what waits.
+	// The last commit, or a landing behind it, can have completed an owed part.
 	return !f.swept && f.settlesPart(d)
-}
-
-// refused is the clocks of the frame that waited, when it arrived or since one of
-// its commits, and that the document holds no longer.
-func (f *stagedFrame) refused(d *Doc) map[ClientID][]ClockRange {
-	if len(f.queued)+len(f.parked) == 0 {
-		return nil
-	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return f.refusedLocked(d)
-}
-
-func (f *stagedFrame) refusedLocked(d *Doc) map[ClientID][]ClockRange {
-	refused := make(map[ClientID][]ClockRange)
-	add := func(waited map[ClientID][]ClockRange) {
-		for client, clocks := range waited {
-			if gone := d.clocksMissing(client, mergeRanges(clocks)); len(gone) > 0 {
-				refused[client] = mergeRanges(slices.Concat(refused[client], gone))
-			}
-		}
-	}
-	add(f.queued)
-	add(f.parked)
-	return refused
 }
 
 // repeatsStalled reports whether the frame repeats a message that waits although
@@ -544,30 +539,39 @@ func (f *stagedFrame) repeatsStalled(d *Doc) bool {
 	return false
 }
 
-func (f *stagedFrame) partial(d *Doc, err error, panicked any) error {
+// missing is what of the frame the document does not keep: the structs that are
+// neither in its store nor in its queue, and the deletions that it has neither made
+// nor kept waiting. A struct or a deletion can leave the frame in many ways: with a
+// commit, with another frame that brought it too, with a landing that refuses it, with
+// a plan that did not commit. So the document is asked, and no list is kept of them.
+func (f *stagedFrame) missing(d *Doc) (rest, deletes map[ClientID][]ClockRange) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	partial := &PartialApplyError{Rest: f.refusedLocked(d), Deletes: make(map[ClientID][]ClockRange), Err: err, Panic: panicked}
-	add := func(to, clocks map[ClientID][]ClockRange) {
-		for client, ranges := range clocks {
-			to[client] = mergeRanges(slices.Concat(to[client], ranges))
-		}
-	}
-	for _, part := range f.parts {
-		plan := part.plan
-		structs := plan.left
-		if !plan.done {
-			structs = plan.novel
-			if plan.live || plan.goes {
-				for client, ranges := range plan.deletes.clients {
-					add(partial.Deletes, map[ClientID][]ClockRange{client: clockRangesOf(ranges)})
-				}
+	name := func(of map[ClientID][]ClockRange, missing func(ClientID, []ClockRange) []ClockRange) map[ClientID][]ClockRange {
+		named := make(map[ClientID][]ClockRange)
+		for client, clocks := range of {
+			if left := missing(client, clocks); len(left) > 0 {
+				named[client] = left
 			}
 		}
-		add(partial.Rest, structs.clocksPast(d.store))
-		add(partial.Deletes, plan.rest)
+		return named
 	}
-	return partial
+	return name(f.carried, d.clocksMissing), name(f.deletes, d.deletionsMissing)
+}
+
+// ends is what the apply returns once nothing more of the frame can go: err where the
+// document keeps all of it.
+func (f *stagedFrame) ends(d *Doc, err error) error {
+	rest, deletes := f.missing(d)
+	if len(rest)+len(deletes) == 0 {
+		return err
+	}
+	return &PartialApplyError{Rest: rest, Deletes: deletes, Err: err}
+}
+
+func (f *stagedFrame) partial(d *Doc, err error, panicked any) error {
+	rest, deletes := f.missing(d)
+	return &PartialApplyError{Rest: rest, Deletes: deletes, Err: err, Panic: panicked}
 }
 
 // relayed is the update of what f committed, for an apply that returns err.
@@ -745,8 +749,7 @@ func (f *stagedFrame) plan(txn *Transaction, part *stagedPart) (*stagedPlan, err
 		return next
 	}
 	now, later := planDeletes(txn, plan, reach)
-	plan.live = anyLive(store, now)
-	changes := plan.live || ready.withoutHeld(store) != nil
+	changes := anyLive(store, now) || ready.withoutHeld(store) != nil
 	parks := left != nil || len(later) > 0
 	plan.slots, plan.deleteSlots = f.slots(d, left), deleteSlots(store, ready, later, reach)
 	if plan.slots <= f.room && left != nil && left.count > f.room && !f.joinsIn(txn, left) {

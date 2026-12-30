@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A deletion view retains the text held before later splits in the same apply, including splits through a surrogate pair.
 - A checked apply that is taken back restores text split through a surrogate pair.
+- A waiting struct keeps a copy of the roots that `WithAllowedRoots` answered, so a caller that changes its slice later does not change what the struct may write under.
 - `provider/websocket`: a peer's update whose apply panics is answered as saved only where the room holds all of it. Otherwise `OnPeerUpdate` refuses it and closes the peer with 4205.
 
 ## [1.55.1-judged-applies] — 2026-12-09

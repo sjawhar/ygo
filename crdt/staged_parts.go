@@ -36,12 +36,6 @@ type stagedPart struct {
 	told bool
 }
 
-// owedAt is clocks that an owed part names, by its place in stagedFrame.given.
-type owedAt struct {
-	ClockRange
-	part int
-}
-
 // stagedPiece is what one part has of a struct or a deletion that several share.
 type stagedPiece struct {
 	ClockRange
@@ -111,8 +105,8 @@ func rangesOfPart(p *OwedPart) *map[ClientID][]ClockRange  { return &p.Ranges }
 func deletesOfPart(p *OwedPart) *map[ClientID][]ClockRange { return &p.Deletes }
 
 // named is what the owed parts name of kind that overlaps spans.
-func (f *stagedFrame) named(kind func(*OwedPart) *map[ClientID][]ClockRange, spans map[ClientID]ClockRange) map[ClientID][]owedAt {
-	named := make(map[ClientID][]owedAt)
+func (f *stagedFrame) named(kind func(*OwedPart) *map[ClientID][]ClockRange, spans map[ClientID]ClockRange) map[ClientID][]listedClocks {
+	named := make(map[ClientID][]listedClocks)
 	if len(spans) == 0 {
 		return named
 	}
@@ -121,7 +115,7 @@ func (f *stagedFrame) named(kind func(*OwedPart) *map[ClientID][]ClockRange, spa
 		name := func(client ClientID, span ClockRange) {
 			for _, r := range clocks[client] {
 				if r = clampRange(r); r.Len > 0 && r.Clock < span.end() && span.Clock < r.end() {
-					named[client] = append(named[client], owedAt{r, given})
+					named[client] = append(named[client], listedClocks{r, given})
 				}
 			}
 		}
@@ -140,41 +134,6 @@ func (f *stagedFrame) named(kind func(*OwedPart) *map[ClientID][]ClockRange, spa
 	return named
 }
 
-// firstOwners is named in order and without overlaps. A clock that several parts
-// name is the first part's.
-func firstOwners(named []owedAt) []owedAt {
-	slices.SortFunc(named, func(a, b owedAt) int {
-		return cmp.Or(cmp.Compare(a.Clock, b.Clock), cmp.Compare(a.part, b.part))
-	})
-	owned := make([]owedAt, 0, len(named))
-	var open waiterQueue[ClockRange] // what starts at or before at, the first part on top
-	at := uint64(0)
-	for next := 0; ; {
-		for len(open) > 0 && open[0].of.end() <= at {
-			open.pop()
-		}
-		if len(open) == 0 {
-			if next == len(named) {
-				return owned
-			}
-			at = named[next].Clock
-		}
-		for ; next < len(named) && named[next].Clock <= at; next++ {
-			open.push(waiter[ClockRange]{uint64(named[next].part), named[next].ClockRange})
-		}
-		part, end := int(open[0].clock), open[0].of.end()
-		if next < len(named) {
-			end = min(end, named[next].Clock)
-		}
-		if n := len(owned); n > 0 && owned[n-1].part == part && owned[n-1].end() == at {
-			owned[n-1].Len += end - at
-		} else {
-			owned = append(owned, owedAt{ClockRange{at, end - at}, part})
-		}
-		at = end
-	}
-}
-
 // leaveToFirst takes from each of parts the clocks of kind that an earlier part
 // names too.
 func (f *stagedFrame) leaveToFirst(parts map[int]*stagedPart, kind func(*OwedPart) *map[ClientID][]ClockRange) {
@@ -187,7 +146,7 @@ func (f *stagedFrame) leaveToFirst(parts map[int]*stagedPart, kind func(*OwedPar
 	}
 	for client, named := range f.named(kind, spans) {
 		for _, o := range firstOwners(named) {
-			if part := parts[o.part]; part != nil {
+			if part := parts[o.owner]; part != nil {
 				clocks := *kind(&part.OwedPart)
 				clocks[client] = append(clocks[client], o.ClockRange)
 			}
@@ -199,7 +158,6 @@ func (f *stagedFrame) leaveToFirst(parts map[int]*stagedPart, kind func(*OwedPar
 // clocks or a waiting struct begin and end. It gives nobody the structs that wait.
 func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stagedPart, part func(int) *stagedPart) error {
 	const queue = -1
-	f.parked = make(map[ClientID][]ClockRange)
 	f.queued, f.repeats, f.shared = make(map[ClientID][]ClockRange), make(map[ClientID][]ClockRange), make(map[ClientID][]stagedPiece)
 	spans := make(map[ClientID]ClockRange, len(all))
 	for client, carried := range f.carried {
@@ -214,21 +172,21 @@ func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stage
 		if repeated := intersectRanges(f.carried[client], waiting); len(repeated) > 0 {
 			f.queued[client] = repeated
 		}
-		var owners []owedAt
+		var owners []listedClocks
 		for _, r := range waiting {
-			owners = append(owners, owedAt{r, queue})
+			owners = append(owners, listedClocks{r, queue})
 		}
 		taken := mergeRanges(slices.Concat(below, waiting))
 		for _, o := range firstOwners(named[client]) {
 			for _, r := range clocksOutside(o.ClockRange, taken) {
-				owners = append(owners, owedAt{r, o.part})
+				owners = append(owners, listedClocks{r, o.owner})
 			}
 		}
 		if len(owners) == 0 {
 			own.items[client] = items
 			continue
 		}
-		slices.SortFunc(owners, func(a, b owedAt) int { return cmp.Compare(a.Clock, b.Clock) })
+		slices.SortFunc(owners, func(a, b listedClocks) int { return cmp.Compare(a.Clock, b.Clock) })
 		edges := make([]uint64, 0, 2*len(owners))
 		for _, o := range owners {
 			edges = append(edges, o.Clock, o.end())
@@ -252,8 +210,8 @@ func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stage
 			to := own
 			if len(owners) > 0 && owners[0].Clock <= clocks.Clock {
 				to = nil
-				if owners[0].part != queue {
-					to = part(owners[0].part)
+				if owners[0].owner != queue {
+					to = part(owners[0].owner)
 				}
 			}
 			if to != nil {
@@ -282,35 +240,19 @@ func (f *stagedFrame) divideDeletes(deletes DeleteSet, own *stagedPart, part fun
 		}
 	}
 	named := f.named(deletesOfPart, spans)
+	f.deletes = merged
 	for _, client := range deletes.orderedClients() {
 		owners := firstOwners(named[client])
 		for _, whole := range merged[client] {
 			var pieces []stagedPiece
-			give := func(from, to uint64, p *stagedPart) {
-				if from == to {
-					return
-				}
+			owners = eachOwned(whole, owners, own.given, func(owner int, r ClockRange) {
+				p := part(owner)
 				if len(p.brings[client]) == 0 {
 					p.order = append(p.order, client)
 				}
-				r := ClockRange{from, to - from}
 				p.brings[client] = append(p.brings[client], r)
 				pieces = append(pieces, stagedPiece{r, p})
-			}
-			for len(owners) > 0 && owners[0].end() <= whole.Clock {
-				owners = owners[1:]
-			}
-			at := whole.Clock
-			for _, o := range owners {
-				if o.Clock >= whole.end() {
-					break
-				}
-				start, end := max(o.Clock, at), min(o.end(), whole.end())
-				give(at, start, own)
-				give(start, end, part(o.part))
-				at = end
-			}
-			give(at, whole.end(), own)
+			})
 			if len(pieces) > 1 {
 				f.sharedDeletes[client] = append(f.sharedDeletes[client], pieces...)
 			}
@@ -759,6 +701,28 @@ func (d *Doc) waitingNear(client ClientID, r ClockRange) []ClockRange {
 	return mergeRanges(clocksOf(near))
 }
 
+// deletionsMissing is what of ranges, which are in order, d has neither deleted nor
+// keeps a deletion waiting for.
+func (d *Doc) deletionsMissing(client ClientID, ranges []ClockRange) []ClockRange {
+	if len(ranges) == 0 {
+		return nil
+	}
+	items, next := d.store.clients[client], d.store.NextClock(client)
+	var undone []ClockRange
+	for _, r := range ranges {
+		at := sort.Search(len(items), func(i int) bool { return clocksIn(items[i]).end() > r.Clock })
+		for ; at < len(items) && items[at].ID.Clock < r.end(); at++ {
+			if from, to := max(items[at].ID.Clock, r.Clock), min(clocksIn(items[at]).end(), r.end()); !items[at].Deleted {
+				undone = append(undone, ClockRange{from, to - from})
+			}
+		}
+		if from := max(next, r.Clock); from < r.end() {
+			undone = append(undone, ClockRange{from, r.end() - from})
+		}
+	}
+	return mergeRanges(subtractRanges(undone, clockRangesOf(deletesTouching(d.store.pendingDs.clients[client], spanOf(ranges)))))
+}
+
 // clocksMissing is ranges, which are in order, without the clocks of client that d
 // holds in its store or its guarded queue.
 func (d *Doc) clocksMissing(client ClientID, ranges []ClockRange) []ClockRange {
@@ -776,7 +740,6 @@ func (f *stagedFrame) noteParked(now *stagedPlan) {
 	if now.parks != nil {
 		f.apart = 0
 		for client, items := range now.parks.clients {
-			f.parked[client] = append(f.parked[client], clocksOf(items)...)
 			for _, item := range items {
 				if f.noteBeside(f.shared[client], clocksIn(item)) {
 					f.repeat(client, item.ID.Clock)

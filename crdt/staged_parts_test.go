@@ -412,19 +412,91 @@ func TestUnit_RoomNeeds_FirstIsTheFirstPartThatFitsBoth(t *testing.T) {
 	}
 }
 
+// The owed part takes the last place, and what the frame's own part brings waits with
+// all of it in the rest.
+func TestUnit_StagedReplay_ADeletionOfWhatARestBringsIsInTheRest(t *testing.T) {
+	r := newStagedRoom(1)
+	x, y, z := ID{Client: 30}, ID{Client: 50}, ID{Client: 40}
+	r.owed = []OwedPart{{ID: "Z", Ranges: map[ClientID][]ClockRange{40: {{0, 1}}}}}
+
+	partial := requirePartial(t, r.page(updateDeleting(map[ClientID][]DeleteRange{30: {{Clock: 0, Len: 1}}},
+		rootItem(x, "t", nil, NewContentString("x")), follows(y, ID{Client: 60}, "y"), follows(z, x, "z"))))
+
+	assert.Equal(t, map[ClientID][]ClockRange{30: {{0, 1}}, 50: {{0, 1}}}, partial.Rest)
+	assert.Equal(t, map[ClientID][]ClockRange{30: {{0, 1}}}, partial.Deletes)
+	assert.Equal(t, 1, r.PendingStats().Guarded)
+}
+
+func TestUnit_StagedReplay_APartThatTheLastCommitCompletesIsTold(t *testing.T) {
+	r := newStagedRoom(4)
+	require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(follows(ID{Client: 40}, stagedN1, "a")), "load"))
+	r.taken()
+	r.owed = []OwedPart{{ID: "A", Ranges: map[ClientID][]ClockRange{40: {{0, 1}}}}}
+
+	require.NoError(t, r.page(craftedUpdate(rootItem(stagedN1, "t", nil, NewContentString("n")))))
+
+	assert.Empty(t, r.owed)
+	assert.Equal(t, []string{"<nil>#0", "A#1"}, r.commits())
+}
+
+// The first commit's drain frees a place, and no clock that N2 waits for arrives.
+func TestUnit_StagedReplay_APlaceThatADrainFreesIsOffered(t *testing.T) {
+	r := newStagedRoom(2)
+	require.NoError(t, r.page(waitingM()))
+	require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(follows(ID{Client: 50}, stagedN1, "p")), "load"))
+	r.land = func(any) error { return errCheckRefused }
+
+	require.NoError(t, r.page(fullResend()))
+
+	assert.Equal(t, uint64(1), r.StateVector().Clock(50))
+	assert.Equal(t, 2, r.PendingStats().Guarded)
+	assert.Empty(t, r.owed)
+}
+
+// A page can have structs wait at every second clock and then send one array over all
+// of them.
+func TestUnit_StagedReplay_AnArrayCutAtEachValueCostsWhatItsLengthDoes(t *testing.T) {
+	const few, many = 500, 5000
+	for name, content := range map[string]func(vals ...any) Content{
+		"any":  func(vals ...any) Content { return NewContentAny(vals...) },
+		"json": func(vals ...any) Content { return NewContentJSON(vals...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			perValue := func(n int) float64 {
+				r := newStagedRoom(2 * n)
+				absent := ID{Client: 60}
+				for i := 1; i < n; i += 2 {
+					require.NoError(t, r.page(craftedUpdate(&Item{ID: ID{Client: 30, Clock: uint64(i)}, Origin: &absent, Content: content("w")})))
+				}
+				update := craftedUpdate(&Item{ID: ID{Client: 30}, Origin: &absent, Content: content(slices.Repeat([]any{"v"}, n)...)})
+				var err error
+				_, bytes := allocated(func() { err = r.page(update) })
+				require.NoError(t, err)
+				require.Equal(t, n/2+1, r.PendingStats().Guarded, "each value joins the one that waits before it")
+				return bytes / float64(n)
+			}
+
+			short, long := perValue(few), perValue(many)
+
+			t.Logf("for each value: %.0f bytes of %d, %.0f of %d", short, few, long, many)
+			assert.Less(t, long, 1.5*short)
+		})
+	}
+}
+
 // The oracle gives out each clock on its own.
 func TestUnit_FirstOwners_GivesEachClockToTheFirstPartThatNamesIt(t *testing.T) {
 	const clocks = 24
 	r := rand.New(rand.NewPCG(7, 364))
 	for range 5000 {
-		named := make([]owedAt, r.IntN(9))
+		named := make([]listedClocks, r.IntN(9))
 		want := slices.Repeat([]int{-1}, clocks)
 		for i := range named {
-			o := owedAt{ClockRange{r.Uint64N(clocks - 6), 1 + r.Uint64N(6)}, r.IntN(4)}
+			o := listedClocks{ClockRange{r.Uint64N(clocks - 6), 1 + r.Uint64N(6)}, r.IntN(4)}
 			named[i] = o
 			for clock := o.Clock; clock < o.end(); clock++ {
-				if want[clock] < 0 || o.part < want[clock] {
-					want[clock] = o.part
+				if want[clock] < 0 || o.owner < want[clock] {
+					want[clock] = o.owner
 				}
 			}
 		}
@@ -435,10 +507,10 @@ func TestUnit_FirstOwners_GivesEachClockToTheFirstPartThatNamesIt(t *testing.T) 
 		for i, o := range owned {
 			if i > 0 {
 				before := owned[i-1]
-				require.True(t, before.end() < o.Clock || before.end() == o.Clock && before.part != o.part, "%v of %v", owned, named)
+				require.True(t, before.end() < o.Clock || before.end() == o.Clock && before.owner != o.owner, "%v of %v", owned, named)
 			}
 			for clock := o.Clock; clock < o.end(); clock++ {
-				got[clock] = o.part
+				got[clock] = o.owner
 			}
 		}
 		require.Equal(t, want, got, "%v of %v", owned, named)
@@ -615,8 +687,8 @@ func TestUnit_StagedReplay_APartsStructBeginsWhereTheDocumentEnds(t *testing.T) 
 	assert.Empty(t, r.owed)
 }
 
-// The landing refuses for good what the frame repeats, or what the frame itself had
-// wait. The document does not hold it, so the frame is not answered as applied,
+// The landing refuses for good what the frame repeats, or what began to wait after
+// the frame arrived. The document does not hold it, so the frame is not answered as applied,
 // and what was refused does not go in as a page's own struct after all.
 func TestUnit_StagedReplay_AMessageRefusedForGoodIsToldToTheFrame(t *testing.T) {
 	refuse := func(any) error { return &RefusedItemsError{Items: []ID{stagedM}, Cause: errCheckRefused} }
@@ -670,14 +742,68 @@ func TestUnit_StagedReplay_AMessageRefusedForGoodIsToldToTheFrame(t *testing.T) 
 			return &RefusedItemsError{Items: []ID{a}, Cause: errCheckRefused}
 		}
 
-		partial := requirePartial(t, r.page(craftedUpdate(
+		landed, _, err := ApplyUpdateV1Held(r.Doc, craftedUpdate(
 			rootItem(stagedN1, "t", nil, NewContentString("n")), follows(a, stagedM, "a"),
-		)))
+		), "page")
 
+		partial := requirePartial(t, err)
 		assert.Equal(t, map[ClientID][]ClockRange{30: {{0, 1}}}, partial.Rest)
 		require.NoError(t, partial.Err)
 		assert.Equal(t, "nm", r.text())
+		require.NotEmpty(t, landed, "the other pages are not sent what the frame committed")
+		peer := New()
+		text := peer.GetText("t")
+		require.NoError(t, ApplyUpdateV1(peer, landed, nil))
+		assert.Equal(t, "n", text.ToString())
 	})
+	// Both senders are pages that hold a, so the second frame can come from another
+	// connection of the page that sent the first.
+	a, end := ID{Client: 30}, ID{Client: 10, Clock: 2}
+	for _, c := range []struct {
+		name    string
+		owed    []OwedPart
+		more    []*Item
+		commits []string
+		text    string
+	}{
+		{"what another frame had wait, behind the last commit", nil, nil,
+			[]string{"<nil>#0", "N#0", "<nil>#1"}, "nmxy"},
+		{"what another frame had wait, before the last commit",
+			[]OwedPart{{ID: "O", Ranges: map[ClientID][]ClockRange{50: {{0, 1}}, 51: {{0, 1}}}}},
+			[]*Item{follows(ID{Client: 50}, end, "c"), follows(ID{Client: 51}, end, "e")},
+			[]string{"<nil>#0", "N#0", "<nil>#1", "O#2"}, "nmxyce"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newStagedRoom(2)
+			r.SetJudgedOrigins(func(origin any) bool { return origin == "page" || origin == "another connection" })
+			require.NoError(t, r.page(waitingM()))
+			r.taken()
+			r.owed = c.owed
+			landings := 0
+			r.land = func(any) error {
+				if landings++; landings == 2 {
+					return &RefusedItemsError{Items: []ID{a}, Cause: errCheckRefused}
+				}
+				return nil
+			}
+			arrived := false
+			r.OnUpdate(func([]byte, any) {
+				if !arrived {
+					arrived = true
+					require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(follows(a, end, "a")), "another connection"))
+					require.Equal(t, 2, r.PendingStats().Guarded)
+				}
+			})
+
+			partial := requirePartial(t, r.page(resend(nil, append([]*Item{follows(stagedN2, stagedM, "xy"), follows(a, end, "a")}, c.more...)...)))
+
+			assert.Equal(t, map[ClientID][]ClockRange{30: {{0, 1}}}, partial.Rest)
+			require.NoError(t, partial.Err)
+			assert.Equal(t, c.commits, r.commits())
+			assert.Equal(t, c.text, r.text())
+			assert.Zero(t, r.PendingStats().Guarded)
+		})
+	}
 }
 
 // A struct that waits names the root its sender may write. Another sender's struct

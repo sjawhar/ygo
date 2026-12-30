@@ -14,13 +14,13 @@ import (
 )
 
 func rangesAs(ranges map[ClientID][]ClockRange) string {
-	as := ""
+	var as strings.Builder
 	for _, client := range slices.Sorted(maps.Keys(ranges)) {
 		for _, r := range ranges[client] {
-			as += fmt.Sprintf(" %d:%d+%d", client, r.Clock, r.Len)
+			fmt.Fprintf(&as, " %d:%d+%d", client, r.Clock, r.Len)
 		}
 	}
-	return as
+	return as.String()
 }
 
 func owned(id any, client ClientID, ranges ...ClockRange) DeleteOwner {
@@ -459,15 +459,17 @@ func TestUnit_Doc_SetDeleteOwners_AStepCostsTheSameBesideManyOwners(t *testing.T
 					d := New(WithGC(false))
 					text := d.GetText("t")
 					require.NoError(t, ApplyUpdateV1(d, updateDeleting(ranges), "page"))
-					steps := 0
+					steps, visited := 0, 0
 					d.SetDeleteOwners(func(any) []DeleteOwner { return owners }, nil, func(v *ApplyView, _ DeleteStep) any {
-						v.EachStepItem(func(DeletedItem) bool { steps++; return true })
+						steps++
+						v.EachStepItem(func(DeletedItem) bool { visited++; return true })
 						return nil
 					})
 					var err error
 					allocs, bytes = allocated(func() { err = ApplyUpdateV1(d, supply, "load") })
 					require.NoError(t, err)
 					require.Equal(t, n, steps)
+					require.Equal(t, n, visited)
 					require.Equal(t, n, text.Len())
 				}
 				return allocs / float64(n), bytes / float64(n)
