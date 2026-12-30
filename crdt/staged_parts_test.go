@@ -126,7 +126,8 @@ func TestUnit_StagedReplay_ARelayedKeystrokeReadsNoMoreOfManyClients(t *testing.
 			t.Run(fmt.Sprintf("%s, observed %t", row.name, observed), func(t *testing.T) {
 				reads := func(clients int, staged bool) (n int) {
 					d := newJudgedParkingDoc()
-					items := []*Item{rootItem(ID{Client: 5}, "t", nil, NewContentString("p"))}
+					items := make([]*Item, 0, 1+clients)
+					items = append(items, rootItem(ID{Client: 5}, "t", nil, NewContentString("p")))
 					for i := range clients {
 						items = append(items, rootItem(ID{Client: ClientID(100 + i)}, "u", nil, NewContentString("x")))
 					}
