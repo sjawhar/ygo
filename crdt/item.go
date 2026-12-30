@@ -617,34 +617,13 @@ func nextDeleteItem(current, root *Item) *Item {
 // item.Content is mutated to hold [0, offset); the returned item holds [offset, end).
 // Both halves are registered in the store. The linked-list pointers are updated.
 func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
-	// Counted and refused here, before the split touches anything at all.
-	//
-	// The half a split adds is a struct the apply made, which Structs does not
-	// count and Split does (countSplit, WithApplyBudget), and countSplit
-	// refuses an apply whose splits pass its budget by a panic the apply
-	// recovers as ErrApplyBudget. The position is not a repair of something
-	// the fork got wrong: until Split existed, countSplit only incremented a
-	// counter and could refuse nothing, so there was no such thing as a
-	// refusal part way through a split. The position is what makes the
-	// refusal possible at all, and these are the two things it must not do:
-	//
-	//   - after Content.Splice, the content is already cut, and cutting is not
-	//     reversible for every content. A delete set that splits inside a
-	//     supplementary character - which only a wire-level delete can do,
-	//     never YText.Delete, since the text API deletes whole characters -
-	//     leaves each half holding one half of a UTF-16 surrogate pair, and the
-	//     rollback's merge of the halves yields two U+FFFD in its place. The
-	//     update is refused, no observer fires, and the state vector is
-	//     unchanged, so re-applying the whole state repairs nothing: every
-	//     reader of that document sees the mojibake from then on.
-	//   - after the right half is built, a split of an item carrying an undo
-	//     redone link leaves the extra struct behind, so a sender refused again
-	//     and again grows the document a struct at a time, which is what the
-	//     budget is there to stop.
-	//
-	// Counted before the split, neither is reachable: nothing of the split has
-	// happened when the panic unwinds, and splitItem has no early return, so
-	// nothing is counted that then does not happen
+	// Counted and refused here, before the split touches anything at all
+	// (countSplit panics, and the apply recovers it as ErrApplyBudget). Once
+	// the right half is built, a split of an item carrying an undo redone link
+	// leaves the extra struct behind, so a sender refused again and again would
+	// grow the document a struct at a time, which is what the budget is there
+	// to stop. splitItem has no early return, so nothing is counted that then
+	// does not happen
 	// (TestUnit_ApplyBudget_ARefusedSplitLeavesTheTextAndTheStoreExactlyAsTheyWere).
 	countSplit(txn)
 	// A drain taken back parks again the items it integrated, whole, and the
@@ -669,7 +648,7 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 			unsplit = copySplitContent(item.Content)
 		}
 	}
-	rightContent := item.Content.Splice(offset) // mutates item.Content → [0, offset)
+	rightContent := txn.splice(item, offset)
 	right := &Item{
 		ID:          ID{Client: item.ID.Client, Clock: item.ID.Clock + offset},
 		Origin:      &ID{Client: item.ID.Client, Clock: item.ID.Clock + offset - 1},

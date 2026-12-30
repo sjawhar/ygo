@@ -1,6 +1,12 @@
 package crdt
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
 
 // InsertedItem describes one item a judged apply integrated. ID is its Yjs
 // client and starting clock: of an item the document already held the start
@@ -116,33 +122,52 @@ type DeletedItem struct {
 // the drain's. A drain that a guarded landing runs is an apply of its own, so
 // its check is shown the drain's deletions alone.
 //
+// A character that this transaction split in two, and both halves of which the
+// apply deleted, is visited whole, though the document then held U+FFFD for
+// each.
+//
 // It costs what the apply deleted and a search of each deleted client's items,
 // not the size of the document. It visits nothing outside an apply check, and
 // panics once the view's callback has returned.
 func (v *ApplyView) EachDeleted(visit func(DeletedItem) bool) {
-	doc := v.liveDoc()
-	j := v.judging()
-	if j == nil {
-		return
+	v.liveDoc()
+	if j := v.judging(); j != nil {
+		visitDeleted(v.state.txn.Load(), j.start.deleted, j.start.sv, visit)
+	}
+}
+
+// visitDeleted calls visit for each item txn deleted since its delete set was
+// before, until visit returns false. An item at or past held is one inserted
+// since. It must run before the commit merges or collects anything.
+func visitDeleted(txn *Transaction, before DeleteSet, held StateVector, visit func(DeletedItem) bool) {
+	var bisected bisectedText
+	if txn.extras != nil {
+		bisected = txn.extras.bisected
 	}
 	// The transaction's delete set gains each clock once, as its item is
-	// deleted, and the commit collects the content only after the check. Items
-	// are deleted whole and merge only in the commit, so each range starts at
-	// an item and ends with one.
-	deleted := v.state.txn.Load().deleteSet
-	for _, client := range deleted.orderedClients() {
-		items := doc.store.clients[client]
-		held := j.start.sv.Clock(client)
-		for _, r := range rangesSince(deleted.clients[client], j.start.deleted.clients[client]) {
+	// deleted. Items are deleted whole and merge only in the commit, so each
+	// range starts at an item and ends with one.
+	for _, client := range txn.deleteSet.orderedClients() {
+		items, start := txn.doc.store.clients[client], held.Clock(client)
+		ranges := rangesSince(txn.deleteSet.clients[client], before.clients[client])
+		if len(bisected.chars) > 0 {
+			// The halves of a character can be deleted in either order, and
+			// only a compacted range is sure to hold both.
+			since := DeleteSet{clients: map[ClientID][]DeleteRange{client: slices.Clone(ranges)}}
+			since.sortAndCompact(client)
+			ranges = since.clients[client]
+		}
+		for _, r := range ranges {
+			end := r.Clock + r.Len
 			at := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= r.Clock })
-			for _, item := range items[at:] {
-				if item.ID.Clock >= r.Clock+r.Len {
-					break
-				}
+			for ; at < len(items) && items[at].ID.Clock < end; at++ {
+				item := items[at]
 				if _, arrivedDeleted := item.Content.(*ContentDeleted); arrivedDeleted {
 					continue
 				}
-				if !visit(deletedItem(item, item.ID.Clock >= held)) {
+				shown := deletedItem(item, item.ID.Clock >= start)
+				at += bisected.rejoin(&shown, items[at+1:], end)
+				if !visit(shown) {
 					return
 				}
 			}
@@ -194,23 +219,141 @@ func (v *ApplyView) Deleted(t SharedType) bool {
 	return at.item != nil && at.item.Deleted
 }
 
-func (j *applyJournal) noteInserted(item *Item) {
-	if item.Parent == nil {
-		return
-	}
+func (j *applyJournal) noteInserted(parent *abstractType, inserted InsertedItem) {
 	if j.inserted == nil {
 		j.inserted = make(map[*abstractType][]InsertedItem)
 	}
+	j.inserted[parent] = append(j.inserted[parent], inserted)
+	j.insertedOrder = append(j.insertedOrder, parent)
+}
+
+// insertedItem is item as it integrates, whatever later splits it.
+func insertedItem(item *Item) InsertedItem {
 	inserted := InsertedItem{ID: item.ID, Key: parentSubKey(item.ParentSub)}
 	inserted.Content, inserted.Type, inserted.Values = readContent(item)
-	if content, wrapped := inserted.Content.(Content); wrapped {
-		// Splits mutate the content header, not its immutable values.
-		if snapshot := copySplitContent(content); snapshot != nil {
-			inserted.Content = snapshot
+	inserted.Content = contentHeader(inserted.Content)
+	return inserted
+}
+
+// contentHeader is content with a header of its own, since splits and merges
+// change an item's content header but not the values it holds.
+func contentHeader(content any) any {
+	if wrapped, isContent := content.(Content); isContent {
+		if header := copySplitContent(wrapped); header != nil {
+			return header
 		}
 	}
-	j.inserted[item.Parent] = append(j.inserted[item.Parent], inserted)
-	j.insertedOrder = append(j.insertedOrder, item.Parent)
+	return content
+}
+
+// bisectedText is the supplementary characters a transaction's splits cut in
+// two, by the ID of the half on the right. The store holds U+FFFD for each half
+// (splitUTF16), from which the character cannot be read back.
+type bisectedText struct {
+	chars map[ID]string
+	order []ID
+}
+
+// splice is item.Content.Splice(offset) for a split of item. It keeps a
+// character the split cuts in two where the transaction can still need it: an
+// apply that can be taken back, a commit whose note reads its deletions, or a
+// step of deletions that an owner's callback reads.
+func (txn *Transaction) splice(item *Item, offset uint64) Content {
+	left, isText := item.Content.(*ContentString)
+	if txn.facts() == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil || !isText {
+		return item.Content.Splice(offset)
+	}
+	whole := left.Str
+	right := left.Splice(offset)
+	if len(left.Str)+len(right.(*ContentString).Str) > len(whole) {
+		b := &txn.beginExtras().bisected
+		if b.chars == nil {
+			b.chars = make(map[ID]string)
+		}
+		id := ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}
+		at := len(left.Str) - len(replacementChar)
+		b.chars[id] = whole[at : at+utf8.UTFMax]
+		b.order = append(b.order, id)
+	}
+	return right
+}
+
+// rejoin adds to shown each item after it, up to clock end, that begins with
+// the second half of the character shown ends with, and gives the character
+// back. It returns how many items it added.
+func (b *bisectedText) rejoin(shown *DeletedItem, after []*Item, end uint64) int {
+	var whole strings.Builder
+	var last string
+	added := 0
+	for ; added < len(after) && after[added].ID.Clock < end; added++ {
+		char, bisected := b.chars[after[added].ID]
+		if !bisected {
+			break
+		}
+		if added == 0 {
+			last = shown.Content.(*ContentString).Str
+		}
+		whole.WriteString(last[:len(last)-len(replacementChar)])
+		whole.WriteString(char)
+		right := after[added].Content.(*ContentString)
+		last = right.Str[len(replacementChar):]
+		shown.Len += right.Len()
+	}
+	if added > 0 {
+		whole.WriteString(last)
+		shown.Content = NewContentString(whole.String())
+	}
+	return added
+}
+
+// takeBack undoes, in store, the splits past the first kept that cut a
+// character of text the store still holds, and records their parents as
+// touched. A rollback runs it once nothing is left between the halves. The
+// commit's merge pass would join them as U+FFFD twice.
+func (b *bisectedText) takeBack(store *StructStore, kept int, touched map[*abstractType]struct{}) {
+	since := b.order[kept:]
+	slices.SortFunc(since, func(a, b ID) int {
+		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Clock, b.Clock))
+	})
+	for at := 0; at < len(since); {
+		id := since[at]
+		items := store.clients[id.Client]
+		first := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= id.Clock })
+		if first == len(items) || items[first].ID != id {
+			at++ // the rollback dropped the text itself
+			continue
+		}
+		left := items[first-1]
+		next := left.Right
+		last := left.Content.(*ContentString).Str
+		var whole strings.Builder
+		end := first
+		for ; at < len(since) && end < len(items) && items[end].ID == since[at]; at, end = at+1, end+1 {
+			half := items[end]
+			whole.WriteString(last[:len(last)-len(replacementChar)])
+			whole.WriteString(b.chars[since[at]])
+			last = half.Content.(*ContentString).Str[len(replacementChar):]
+			if half.ParentSub != nil && half.Parent != nil && half.Parent.itemMap[*half.ParentSub] == half {
+				half.Parent.itemMap[*half.ParentSub] = left
+			}
+			next = half.Right
+			half.Left, half.Right = nil, nil
+		}
+		whole.WriteString(last)
+		left.Content = NewContentString(whole.String())
+		left.Right = next
+		if next != nil {
+			next.Left = left
+		}
+		if left.Parent != nil {
+			touched[left.Parent] = struct{}{}
+		}
+		store.clients[id.Client] = slices.Delete(items, first, end)
+	}
+	for _, id := range since {
+		delete(b.chars, id)
+	}
+	b.order = b.order[:kept]
 }
 
 func deletedItem(item *Item, inserted bool) DeletedItem {

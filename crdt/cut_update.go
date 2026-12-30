@@ -31,23 +31,12 @@ func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byt
 	}
 	take := make(map[ClientID][]*Item)
 	for client, items := range all {
-		ranges := slices.Clone(from[client])
-		slices.SortFunc(ranges, func(a, b ClockRange) int { return cmp.Compare(a.Clock, b.Clock) })
-		normalized := ranges[:0]
-		for _, r := range ranges {
+		for _, r := range from[client] {
 			if _, err := structEnd(r.Clock, r.Len); err != nil {
 				return nil, nil, err
 			}
-			if r.Len == 0 {
-				continue
-			}
-			if n := len(normalized); n > 0 && r.Clock <= normalized[n-1].Clock+normalized[n-1].Len {
-				last := &normalized[n-1]
-				last.Len = max(last.Clock+last.Len, r.Clock+r.Len) - last.Clock
-			} else {
-				normalized = append(normalized, r)
-			}
 		}
+		normalized := mergeRanges(from[client])
 		var left []*Item
 		at := 0
 		for _, item := range items {
@@ -84,6 +73,26 @@ func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byt
 		all[client] = left
 	}
 	return encodeCutStoreV1(all, ds), encodeStructStoreV1(take, newDeleteSet(), nil), nil
+}
+
+// mergeRanges is ranges in clock order, with those that overlap or touch joined
+// and the empty ones left out. The end of each must be a clock.
+func mergeRanges(ranges []ClockRange) []ClockRange {
+	sorted := slices.Clone(ranges)
+	slices.SortFunc(sorted, func(a, b ClockRange) int { return cmp.Compare(a.Clock, b.Clock) })
+	merged := sorted[:0]
+	for _, r := range sorted {
+		if r.Len == 0 {
+			continue
+		}
+		if n := len(merged); n > 0 && r.Clock <= merged[n-1].Clock+merged[n-1].Len {
+			last := &merged[n-1]
+			last.Len = max(last.Clock+last.Len, r.Clock+r.Len) - last.Clock
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
 }
 
 // splitCutItem splits a decoded, unintegrated struct without touching any

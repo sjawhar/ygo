@@ -18,8 +18,9 @@ func (d *Doc) View(fn func(*ApplyView)) {
 // WithCommitNote sets a callback for each transaction that commits a change,
 // including a remote apply that only parks structs or deletes. A drain of
 // parked structs is part of the apply that drains them. Format cleanup is a
-// separate transaction. Refusals and transactions that change nothing do not
-// call fn.
+// separate transaction. An owner's step (Doc.SetDeleteOwners) counts as a
+// change, also where its clocks were deleted before. Refusals and transactions
+// that change nothing do not call fn.
 //
 // The callback runs under the write lock after the changes are integrated,
 // before any observer runs. Use view for document reads. Treat txn as read-only
@@ -40,6 +41,7 @@ func (d *Doc) SetCommitNote(fn func(txn *Transaction, view *ApplyView) any) {
 
 func (d *Doc) noteCommit(txn *Transaction) (note, panicked any) {
 	view := newApplyView(d, txn, false)
+	view.state.noting = true
 	defer view.state.expire()
 	txn.done = true
 	defer func() {

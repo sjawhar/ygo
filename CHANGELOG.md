@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `InsertedItem.Values` preserves every value of a keyed `ContentAny` or `ContentJSON` entry.
 - `ApplyView.EachDeleted` visits newly deleted content before collection, including partial strings and children of deleted shared types.
 - `ApplyView.EachPendingDelete` exposes the document's waiting deletion ranges during a judged apply.
+- `Doc.SetCommitFacts` opts a document into immutable insertion and deletion facts read through `ApplyView.EachCommittedInsert` and `ApplyView.EachCommittedDelete` inside its commit note.
+- `ApplyView.Clock` reads one client's next missing clock without copying the document's state vector.
+- `HeldMessagesError`, `GuardedMessage` and `GuardedLanding.Message` let an apply check request separate landings for original message groups, retaining held messages without reporting them as refused.
+- `Doc.SetDeleteOwners`, `ApplyView.EachStepItem` and `ApplyView.EachDeleteStep` attribute ready waiting deletions to their original messages in arrival order, without delaying those deletions.
+- `Doc.SetGuardedRefusalNote` records guarded refusals under the document lock before another transaction can start.
+- `Doc.SetStagedReplay`, `OwedPart`, `ApplyView.FramePart` and `ApplyView.FrameRest` let a caller preserve original-message ranges when only a prefix fits beside a guarded queue.
+- `PartialApplyError` reports a committed prefix and the ranges still held by the sender; it does not match `ErrPendingCap`.
+- `Doc.SetGuardedRetry` asks the caller, for each frame that repeats a waiting message with all it depends on, whether to offer the queue once more before the frame, with a progress counter for the caller's retry policy. It asks whether or not the rest of the frame has room.
+
+### Fixed
+
+- A deletion view retains the text held before later splits in the same apply, including splits through a surrogate pair.
+- A checked apply that is taken back restores text split through a surrogate pair.
+- `provider/websocket`: a peer's update whose apply panics is answered as saved only where the room holds all of it. Otherwise `OnPeerUpdate` refuses it and closes the peer with 4205.
 
 ## [1.55.1-judged-applies] — 2026-12-09
 

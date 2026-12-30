@@ -159,6 +159,9 @@ func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ...ApplyOption)
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if frame := doc.newStagedFrame(); frame != nil {
+		return frame.run(doc, origin, o, func(txn *Transaction) error { return applyV1Txn(txn, update) })
+	}
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
@@ -182,6 +185,19 @@ func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, er
 // peer that holds the same document needs none of it. It decides under the
 // lock the apply holds, so a concurrent apply cannot change the answer.
 func ApplyUpdateV1Held(doc *Doc, update []byte, origin any) (landed []byte, held bool, err error) {
+	if frame := doc.newStagedFrame(); frame != nil {
+		frame.relays = true
+		err = frame.run(doc, origin, applyOptions{}, func(txn *Transaction) error {
+			applyErr := applyV1Txn(txn, update)
+			held = applyErr == nil && !txn.changesDoc() && holdsUpdate(txn, update)
+			return applyErr
+		})
+		if err != nil {
+			landed, err = frame.relayed(err)
+			return landed, false, err
+		}
+		return nil, held && frame.commits == 0, nil
+	}
 	var failed *[]byte
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
@@ -192,15 +208,18 @@ func ApplyUpdateV1Held(doc *Doc, update []byte, origin any) (landed []byte, held
 			txn.landed = failed
 		} else if !txn.changesDoc() {
 			// An apply that changed nothing either held all of update or parked part of it.
-			if structs, ds, decodeErr := decodeStructsV1(New(), update); decodeErr == nil {
-				held = storeContains(txn.doc.store, structs, ds)
-			}
+			held = holdsUpdate(txn, update)
 		}
 	}, origin)
 	if failed != nil {
 		landed = *failed
 	}
 	return landed, held, err
+}
+
+func holdsUpdate(txn *Transaction, update []byte) bool {
+	structs, ds, err := decodeStructsV1(New(), update)
+	return err == nil && storeContains(txn.doc.store, structs, ds)
 }
 
 // encodeTxnV1Locked encodes the structs txn has added to the store so far, the
@@ -345,6 +364,9 @@ func mergeParts(state []byte, parts [][]byte, merge func(...[]byte) ([]byte, err
 // follow it, once its observers have fired, to clean up the format markers it
 // left redundant, as in Yjs, with its own update and observer callbacks.
 func ApplyUpdateV2(doc *Doc, update []byte, origin any) error {
+	if frame := doc.newStagedFrame(); frame != nil {
+		return frame.run(doc, origin, applyOptions{}, func(txn *Transaction) error { return applyV2Txn(txn, update) })
+	}
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
@@ -845,6 +867,27 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 	if landing := replayingGuarded(txn); landing != nil {
 		landing.attachParkedRoots(withinUpdatePending, group)
+	}
+	if frame := txn.stagedApply(); frame != nil {
+		if !budget.deleteSetRead {
+			if budget.deleteSet, budget.deleteSetRanges, err = decodeDeleteSet(dec); err != nil {
+				return wrapUpdateErr(err)
+			}
+			budget.deleteSetRead = true
+		}
+		// A frame taken back for a retry is not decoded again, so its ranges count here.
+		countDecodedRanges(txn, budget.deleteSetRanges)
+		budget.deleteSetRanges = 0
+		structs, deletes, err := frame.take(txn, budget.remaining, budget.deleteRoom, withinUpdatePending, group, budget.deleteSet)
+		if err != nil {
+			return err
+		}
+		budget.deleteSet = deletes
+		if numClients == 1 {
+			group = structs
+		} else {
+			withinUpdatePending = structs
+		}
 	}
 	applying = true
 	// 2. Integrate them, a one-client update in clock order and the rest in

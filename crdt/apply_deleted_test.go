@@ -1,8 +1,11 @@
 package crdt
 
 import (
+	"cmp"
+	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,7 +67,7 @@ func passDeletions(*ApplyView) error { return nil }
 
 // deletedIn is what each run of runs was shown deleted.
 func deletedIn(runs []deletionRun) [][]string {
-	deleted := [][]string{}
+	deleted := make([][]string, 0, len(runs))
 	for _, run := range runs {
 		deleted = append(deleted, run.deleted)
 	}
@@ -157,6 +160,253 @@ func TestUnit_ApplyView_EachDeletedVisitsEachClockOnceWhereRangesOverlap(t *test
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestUnit_ApplyView_EachDeletedKeepsContentBeforeLaterSplits(t *testing.T) {
+	seed, err := hex.DecodeString("01020a00070101610204000a0004f090808000")
+	require.NoError(t, err)
+	for _, f := range applyFormats {
+		for _, tc := range []struct {
+			name   string
+			update string
+		}{
+			{"parent only", "00010a010001"},
+			{"parent then redundant child", "00010a0200010201"},
+			{"redundant child then parent", "00010a0202010001"},
+			{"repeated redundant child", "00010a03000102010201"},
+		} {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				update, err := hex.DecodeString(tc.update)
+				require.NoError(t, err)
+				d := New(WithClientID(7))
+				require.NoError(t, applyIn(t, d, f.v2, seed))
+				var first, second []string
+				calls := 0
+				d.SetApplyCheck(func(_ any, v *ApplyView) error {
+					calls++
+					first, second = eachDeleted(v), eachDeleted(v)
+					seen := map[ID]bool{}
+					textBytes := 0
+					v.EachDeleted(func(item DeletedItem) bool {
+						assert.False(t, item.Inserted)
+						for clock := item.ID.Clock; clock < item.ID.Clock+item.Len; clock++ {
+							id := ID{Client: item.ID.Client, Clock: clock}
+							assert.False(t, seen[id], "clock %v visited twice", id)
+							seen[id] = true
+						}
+						if text, ok := item.Content.(*ContentString); ok {
+							textBytes += len(text.Str)
+							assert.Equal(t, "\U00010000", text.Str)
+							assert.Equal(t, uint64(2), item.Len)
+							require.IsType(t, &YText{}, item.Parent)
+						}
+						return true
+					})
+					assert.Len(t, seen, 3)
+					assert.Equal(t, 4, textBytes)
+					return nil
+				})
+				require.NoError(t, applyIn(t, d, f.v2, update))
+				want := []string{`10:0 type +1`, "10:1 string \"\U00010000\" +2"}
+				assert.Equal(t, want, first)
+				assert.Equal(t, want, second, "a second walk of the same check")
+				assert.Equal(t, 1, calls)
+				require.NoError(t, applyIn(t, d, f.v2, update))
+				assert.Equal(t, 1, calls, "a resend deletes nothing new")
+			})
+		}
+	}
+}
+
+func TestUnit_DeletedItem_SplitCharactersAreWholeAcrossDeleteOrderings(t *testing.T) {
+	for _, f := range applyFormats {
+		for _, tc := range []struct {
+			name    string
+			text    string
+			entries []rawDeleteEntry
+			want    string
+		}{
+			{
+				"parent first", "\U00010000",
+				[]rawDeleteEntry{{client: 10, ranges: []DeleteRange{{Clock: 0, Len: 1}}}, {client: 20, ranges: []DeleteRange{{Clock: 1, Len: 1}}}},
+				"20:0 string \"\U00010000\" +2",
+			},
+			{
+				"child first", "\U00010000",
+				[]rawDeleteEntry{{client: 20, ranges: []DeleteRange{{Clock: 1, Len: 1}}}, {client: 10, ranges: []DeleteRange{{Clock: 0, Len: 1}}}},
+				"20:0 string \"\U00010000\" +2",
+			},
+			{
+				"first half first", "\U00010000",
+				[]rawDeleteEntry{{client: 20, ranges: []DeleteRange{{Clock: 0, Len: 1}}}, {client: 10, ranges: []DeleteRange{{Clock: 0, Len: 1}}}},
+				"20:0 string \"\U00010000\" +2",
+			},
+			{
+				"both boundaries split characters", "\U00010000a\U00010001",
+				[]rawDeleteEntry{{client: 20, ranges: []DeleteRange{{Clock: 1, Len: 3}}}, {client: 10, ranges: []DeleteRange{{Clock: 0, Len: 1}}}},
+				"20:0 string \"\U00010000a\U00010001\" +5",
+			},
+		} {
+			for _, keyed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/keyed=%t", f.name, tc.name, keyed), func(t *testing.T) {
+					parent := rootItem(ID{Client: 10}, "hidden", nil, NewContentType(&NewYXmlElement("p").abstractType))
+					child := &Item{ID: ID{Client: 20}, parentID: &ID{Client: 10}, Content: NewContentString(tc.text)}
+					want := tc.want
+					if keyed {
+						child.ParentSub = strPtr("k")
+						want = strings.Replace(want, "20:0 ", "20:0[k] ", 1)
+					}
+					d := New(WithClientID(7))
+					require.NoError(t, applyIn(t, d, f.v2, craftedUpdate(parent, child)))
+					var got []string
+					apply := ApplyUpdateV1
+					if f.v2 {
+						apply = ApplyUpdateV2
+					}
+					d.SetApplyCheck(func(_ any, v *ApplyView) error {
+						got = eachDeleted(v)
+						v.EachDeleted(func(item DeletedItem) bool {
+							assert.False(t, item.Inserted)
+							if item.ID.Client == 20 {
+								require.IsType(t, &YXmlElement{}, item.Parent)
+								assert.Equal(t, uint64(utf16Len(tc.text)), item.Len)
+							}
+							return true
+						})
+						return nil
+					})
+					require.NoError(t, apply(d, encodeRawDeleteSet(tc.entries, f.v2), nil))
+					assert.Equal(t, []string{`10:0 type +1`, want}, got)
+				})
+			}
+		}
+	}
+}
+
+func TestUnit_DeletedItem_OnlyOneDeletedHalfIsNotRejoined(t *testing.T) {
+	for _, f := range applyFormats {
+		for _, clock := range []uint64{0, 1} {
+			t.Run(fmt.Sprintf("%s/clock=%d", f.name, clock), func(t *testing.T) {
+				d := New(WithClientID(7))
+				require.NoError(t, applyIn(t, d, f.v2, craftedUpdate(rootItem(ID{Client: 10}, "t", nil, NewContentString("\U00010000")))))
+				runs := recordDeletions(d, passDeletions)
+				require.NoError(t, applyIn(t, d, f.v2, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: clock, Len: 1}}})))
+				assert.Equal(t, [][]string{{fmt.Sprintf("10:%d string \"�\" +1", clock)}}, deletedIn(*runs))
+				assert.Equal(t, "�", d.GetText("t").ToString())
+			})
+		}
+	}
+}
+
+// A character that an earlier apply split is not given back: its halves are
+// shown as U+FFFD, as the document held them, each clock once. How many items
+// they come in is not promised. The commit that split them joins them again
+// unless something lies between.
+func TestUnit_DeletedItem_CharactersRejoinOnlyWithinTheSameApply(t *testing.T) {
+	for _, f := range applyFormats {
+		for _, tc := range []struct {
+			name  string
+			right *ID
+			text  string
+		}{
+			{"inserted between the halves", &ID{Client: 10, Clock: 1}, "\uFFFDx\uFFFD"},
+			{"inserted after both halves", nil, "\uFFFD\uFFFDx"},
+		} {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				d := New(WithClientID(7))
+				require.NoError(t, applyIn(t, d, f.v2, craftedUpdate(rootItem(ID{Client: 10}, "t", nil, NewContentString("\U00010000")))))
+				d.SetApplyCheck(passEverything)
+				require.NoError(t, applyIn(t, d, f.v2, craftedUpdate(&Item{
+					ID: ID{Client: 20}, Origin: &ID{Client: 10}, OriginRight: tc.right, Content: NewContentString("x"),
+				})))
+				require.Equal(t, tc.text, d.GetText("t").ToString())
+
+				var shown []DeletedItem
+				d.SetApplyCheck(func(_ any, v *ApplyView) error {
+					v.EachDeleted(func(item DeletedItem) bool {
+						item.Content = item.Content.(*ContentString).Str // readable only here
+						shown = append(shown, item)
+						return true
+					})
+					return nil
+				})
+				require.NoError(t, applyIn(t, d, f.v2, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 0, Len: 2}}})))
+
+				slices.SortFunc(shown, func(a, b DeletedItem) int { return cmp.Compare(a.ID.Clock, b.ID.Clock) })
+				next, content := ID{Client: 10}, ""
+				for _, item := range shown {
+					assert.Equal(t, next, item.ID)
+					assert.False(t, item.Inserted)
+					next.Clock += item.Len
+					content += item.Content.(string)
+				}
+				assert.Equal(t, uint64(2), next.Clock)
+				assert.Equal(t, "\uFFFD\uFFFD", content)
+				assert.Equal(t, "x", d.GetText("t").ToString())
+			})
+		}
+	}
+}
+
+func TestUnit_DeletedItem_NewlyInsertedSplitCharactersKeepTheirOriginalContent(t *testing.T) {
+	for _, f := range applyFormats {
+		t.Run(f.name, func(t *testing.T) {
+			d := New(WithClientID(7))
+			runs := recordDeletions(d, passDeletions)
+			parent := rootItem(ID{Client: 10}, "hidden", nil, NewContentType(&NewYXmlElement("p").abstractType))
+			child := &Item{ID: ID{Client: 10, Clock: 1}, parentID: &ID{Client: 10}, Content: NewContentString("\U00010000")}
+			update := updateDeleting(map[ClientID][]DeleteRange{10: {{Clock: 0, Len: 1}, {Clock: 2, Len: 1}}}, parent, child)
+			require.NoError(t, applyIn(t, d, f.v2, update))
+			require.Len(t, *runs, 1)
+			assert.Equal(t, []string{`10:0 type`, "10:1 string \"\U00010000\""}, (*runs)[0].inserted)
+			assert.Equal(t, []string{`10:0 type +1 new`, "10:1 string \"\U00010000\" +2 new"}, (*runs)[0].deleted)
+		})
+	}
+}
+
+func TestUnit_ApplyView_EachDeletedKeepsContentBeforeItsDrainSplitsIt(t *testing.T) {
+	seed, err := hex.DecodeString("01020a00070101610204000a0004f090808000")
+	require.NoError(t, err)
+	for _, f := range applyFormats {
+		t.Run(f.name, func(t *testing.T) {
+			d := New(WithClientID(7))
+			require.NoError(t, applyIn(t, d, f.v2, seed))
+			parked := craftedUpdate(&Item{
+				ID: ID{Client: 20, Clock: 1}, Origin: &ID{Client: 10, Clock: 1}, Content: NewContentString("x"),
+			})
+			require.NoError(t, applyIn(t, d, f.v2, parked))
+			require.Equal(t, 1, d.PendingStats().Items)
+			runs := recordDeletions(d, passDeletions)
+			update := updateDeleting(
+				map[ClientID][]DeleteRange{10: {{Clock: 0, Len: 1}}},
+				rootItem(ID{Client: 20}, "t", nil, NewContentString("P")),
+			)
+			require.NoError(t, applyIn(t, d, f.v2, update))
+			deleted := []string{`10:0 type +1`, "10:1 string \"\U00010000\" +2"}
+			assert.Equal(t, [][]string{
+				deleted,
+				append(slices.Clone(deleted), `20:1 string "x" +1 new`),
+			}, deletedIn(*runs))
+			require.Len(t, *runs, 2)
+			assert.False(t, (*runs)[0].drained)
+			assert.True(t, (*runs)[1].drained)
+			assert.Zero(t, d.PendingStats().Items)
+		})
+	}
+}
+
+func TestUnit_ApplyView_EachDeletedLeavesOutARefusedTruncatedDelete(t *testing.T) {
+	d := New(WithClientID(7))
+	parent := rootItem(ID{Client: 10}, "hidden", nil, NewContentType(&NewYXmlElement("p").abstractType))
+	child := &Item{ID: ID{Client: 10, Clock: 1}, parentID: &ID{Client: 10}, Content: NewContentString("abc")}
+	judgedApply(t, d, craftedUpdate(parent, child), nil)
+	before := EncodeStateAsUpdateV1(d, nil)
+	runs := recordDeletions(d, passDeletions)
+	require.ErrorIs(t, ApplyUpdateV1(d, []byte{0, 1, 10, 2, 0, 1, 2}, nil), ErrInvalidUpdate)
+	assert.Empty(t, *runs)
+	assert.Equal(t, before, EncodeStateAsUpdateV1(d, nil))
+	judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 0, Len: 1}, {Clock: 2, Len: 1}}}), nil)
+	assert.Equal(t, [][]string{{`10:0 type +1`, `10:1 string "a" +1`, `10:2 string "b" +1`, `10:3 string "c" +1`}}, deletedIn(*runs))
 }
 
 // Deleting an element deletes what it holds, and each of those items is shown
@@ -510,4 +760,66 @@ func TestUnit_ApplyView_EachDeletedAndEachPendingDeleteVisitNothingOutsideAnAppl
 	})
 	assert.Panics(t, func() { eachDeleted(kept) }, "a view kept past its check")
 	assert.Panics(t, func() { eachPendingDelete(kept) }, "a view kept past its check")
+}
+
+func BenchmarkApplyUpdate_ApplyCheckManyItems(b *testing.B) {
+	for _, n := range []int{1_000, 10_000} {
+		items := make([]*Item, n)
+		for i := range items {
+			items[i] = rootItem(ID{Client: 10, Clock: uint64(i)}, "hidden", strPtr(fmt.Sprintf("k%d", i)), NewContentString("x"))
+		}
+		state := craftedUpdate(items...)
+		deletion := deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 0, Len: uint64(n)}}})
+		parent := rootItem(ID{Client: 10}, "hidden", nil, NewContentType(&NewYXmlElement("p").abstractType))
+		child := &Item{ID: ID{Client: 20}, parentID: &ID{Client: 10}, Content: NewContentString(strings.Repeat("\U00010000", n))}
+		bisectedState := craftedUpdate(parent, child)
+		ranges := make([]DeleteRange, n)
+		for i := range ranges {
+			ranges[i] = DeleteRange{Clock: uint64(2*i + 1), Len: 1}
+		}
+		bisectedDelete := encodeRawDeleteSet([]rawDeleteEntry{
+			{client: 10, ranges: []DeleteRange{{Clock: 0, Len: 1}}},
+			{client: 20, ranges: ranges},
+		}, false)
+		for _, tc := range []struct {
+			name   string
+			held   []byte
+			update []byte
+			want   int
+		}{
+			{"insert", nil, state, n},
+			{"delete", state, deletion, n},
+			{"bisected", bisectedState, bisectedDelete, 2*n + 1},
+		} {
+			b.Run(fmt.Sprintf("%s/items=%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					b.StopTimer()
+					d := New(WithClientID(7))
+					if tc.held != nil {
+						if err := ApplyUpdateV1(d, tc.held, nil); err != nil {
+							b.Fatal(err)
+						}
+					}
+					visited := 0
+					d.SetApplyCheck(func(_ any, v *ApplyView) error {
+						if tc.held == nil {
+							v.EachInserted(func(InsertedItem) bool { visited++; return true })
+						} else {
+							v.EachDeleted(func(item DeletedItem) bool { visited += int(item.Len); return true })
+						}
+						return nil
+					})
+					b.StartTimer()
+					if err := ApplyUpdateV1(d, tc.update, nil); err != nil {
+						b.Fatal(err)
+					}
+					if visited != tc.want {
+						b.Fatalf("visited %d clocks, want %d", visited, tc.want)
+					}
+				}
+			})
+		}
+	}
 }

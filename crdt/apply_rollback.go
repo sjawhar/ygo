@@ -70,12 +70,14 @@ import (
 //
 // Splits of items the document already held stay: a split leaves the same
 // content, and the transaction's commit merges each split back
-// (tryMergeWithLefts) once the items between the halves are gone. A remote
-// update that would integrate a subdocument or a move is refused before
-// anything is integrated, since registering either reaches outside the
-// document's lists (refuseOnBoundedDoc). A drain can still land one that an
-// unbounded apply parked, and a drain taken back gives back what it changed
-// outside the lists, as of the drain's start (drainParked).
+// (tryMergeWithLefts) once the items between the halves are gone. The one
+// split that does not leave the same content cuts a supplementary character in
+// two, and is undone here (bisectedText.takeBack). A remote update that would
+// integrate a subdocument or a move is refused before anything is integrated,
+// since registering either reaches outside the document's lists
+// (refuseOnBoundedDoc). A drain can still land one that an unbounded apply
+// parked, and a drain taken back gives back what it changed outside the lists,
+// as of the drain's start (drainParked).
 
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
@@ -144,6 +146,9 @@ type applyPoint struct {
 	changed  map[*abstractType]changedType
 	newItems int
 	inserted int
+	bisected int
+	recorded int
+	steps    int
 	roots    map[string]struct{}
 	mapPrev  map[mapSlot]*Item
 	// fmtPrev is the formatting flags of each type the apply changed them
@@ -173,7 +178,11 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		deleted:  copyDeleteSet(txn.deleteSet),
 		changed:  make(map[*abstractType]changedType, len(txn.changed)),
 		newItems: len(txn.newItems),
+		recorded: txn.facts().insertions(),
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
+	}
+	if x := txn.extras; x != nil {
+		point.bisected, point.steps = len(x.bisected.order), len(x.deleteSteps)
 	}
 	for t, c := range txn.changed {
 		point.changed[t] = changedType{keys: maps.Clone(c.keys), order: c.order}
@@ -255,6 +264,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
 	j.check = d.applyCheck
+	txn.frame.bound(state, &j.tally)
 }
 
 // pendingMovesAt is the store's pending moves as a point of an apply found
@@ -847,7 +857,7 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 	}
 	s.pending = j.pending
 	txn.doc.guarded = j.guarded
-	txn.guardedNew = nil
+	txn.boundedApply.guardedNew = nil
 	j.pendingDs.restore(s)
 	j.pendingMoves.restore(s)
 
@@ -933,6 +943,12 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		}
 	}
 
+	// A final rollback of a speculation gives each split item its content back
+	// itself (restoreSplits).
+	if x := txn.extras; x != nil && (j.speculation == nil || point != &j.start) {
+		x.bisected.takeBack(s, point.bisected, touched)
+	}
+
 	// Root types named since point.
 	for name := range d.share {
 		if _, held := point.roots[name]; !held {
@@ -973,6 +989,11 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		j.inserted[parent] = items[:len(items)-1]
 	}
 	j.insertedOrder = j.insertedOrder[:point.inserted]
+	txn.facts().forget(point.recorded)
+	if x := txn.extras; x != nil {
+		clear(x.deleteSteps[point.steps:])
+		x.deleteSteps = x.deleteSteps[:point.steps]
+	}
 }
 
 // restoreMapKeys gives each map key a new item took since point its value
@@ -1323,7 +1344,11 @@ func refuseOverBudget(txn *Transaction) error {
 	if j == nil {
 		return nil
 	}
-	return j.tally.integratedErr()
+	err := j.tally.integratedErr()
+	if err == nil {
+		txn.frame.uncharge(txn)
+	}
+	return err
 }
 
 // noteIntegrated records item with txn's apply, where the apply adds a struct
@@ -1333,6 +1358,11 @@ func refuseOverBudget(txn *Transaction) error {
 // the apply that parked it did not name (checkParkedRoot), counts the struct
 // and its bytes against the budget, and records its client for the apply
 // check (touch).
+//
+// It also shows the struct to the apply check (EachInserted) and keeps it for
+// the commit note (EachCommittedInsert), after the root checks, so that neither
+// has a struct that a root check then keeps out. A GC struct has no parent and
+// is in neither.
 //
 // A struct the drain of the pending queue adds is not the update's and is not
 // counted: refusing the update for what an earlier update parked would let
@@ -1349,18 +1379,25 @@ func refuseOverBudget(txn *Transaction) error {
 // charged at park (countSplit).
 func noteIntegrated(txn *Transaction, item *Item) {
 	checkParkedRoot(txn, item)
-	t := txn.doc.tally()
+	t, j := txn.doc.tally(), txn.applyJournal()
+	if t != nil {
+		t.checkItemRoot(txn.doc, item.Parent)
+	}
+	checked, facts := t != nil && j != nil && j.check != nil, txn.facts()
+	if item.Parent != nil && (checked || facts != nil) {
+		inserted := insertedItem(item)
+		if checked {
+			j.noteInserted(item.Parent, inserted)
+			if landing := replayingGuarded(txn); landing != nil && item.Parent.item != nil {
+				landing.parents[item.ID] = item.Parent.item.ID
+			}
+		}
+		facts.noteInserted(item, inserted)
+	}
 	if t == nil {
 		return
 	}
-	t.checkItemRoot(txn.doc, item.Parent)
-	if j := txn.applyJournal(); j != nil && j.check != nil {
-		j.noteInserted(item)
-		if landing := replayingGuarded(txn); landing != nil && item.Parent != nil && item.Parent.item != nil {
-			landing.parents[item.ID] = item.Parent.item.ID
-		}
-	}
-	if j := txn.applyJournal(); !j.inDrain() {
+	if !j.inDrain() {
 		t.integrated(item)
 		j.touch(item.ID.Client)
 	}

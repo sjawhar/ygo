@@ -45,7 +45,10 @@ type PeerUpdateInfo struct {
 // Connection" otherwise, as @hocuspocus/server closes on a beforeHandleMessage
 // rejection. When apply ran and the room itself did not take the update
 // (apply returned an error other than a refused drain), the peer is answered
-// as it would be without a hook, and closed only for a *PeerClose.
+// as it would be without a hook, and closed only for a *PeerClose. An apply that
+// panics, as a callback of the document can make it, has applied the update only
+// if info.Doc then holds all of it. Otherwise the hook has refused the update,
+// also when it recovers the panic.
 //
 // The close is needed because the client's later edits build on the refused
 // one, so the room could not integrate them. The client still holds the
@@ -114,6 +117,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 	var (
 		mu               sync.Mutex
 		called, returned bool
+		applyReturned    bool // false once applyDone is closed: the apply panicked
 		applyErr         error
 		applyHeld        bool
 		applyDone        = make(chan struct{})
@@ -132,6 +136,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 		mu.Unlock()
 		defer close(applyDone)
 		applyHeld, applyErr = p.applyToRoom(update)
+		applyReturned = true
 		return applyErr
 	}
 	var hookErr error
@@ -145,7 +150,14 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 	if ranApply {
 		<-applyDone // an apply that started before the return finishes first
 	}
-	if ranApply && updateStood(applyErr) {
+	stood := applyReturned && updateStood(applyErr)
+	if ranApply && !applyReturned {
+		// The document raises a callback's panic both where it took the update back
+		// and where the update had committed, so only its content tells which.
+		holds, err := crdt.DocContainsUpdateV1(p.room.doc, update)
+		stood = err == nil && holds
+	}
+	if stood {
 		return true, applyHeld, nil
 	}
 	p.server.log().Debug("peer update refused", "room", p.roomName,
@@ -155,7 +167,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 		if code, reason, ok := sendableClose(refusal.Code, refusal.Reason); ok {
 			return false, false, &PeerClose{Code: code, Reason: reason, Stateless: refusal.Stateless}
 		}
-	} else if ranApply {
+	} else if applyReturned {
 		// The room did not take the update: answered as without a hook.
 		return false, false, nil
 	}

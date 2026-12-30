@@ -117,6 +117,19 @@ The same machinery handles delete-set entries that target not-yet-integrated ite
 
 The queue is bounded (default 100,000 parked items; configurable via `crdt.WithMaxPendingItems` or `Server.MaxPendingItems`). An update that would push past the cap returns `ErrInvalidUpdate` and leaves the document unchanged: the apply checks the whole update against the cap before it integrates any of it (`pendingBudget.checkBeforeApply`). See the v1.8.0 CHANGELOG and #46 for the security rationale. The same cap bounds, separately, the delete ranges parked waiting for the structs they delete, also checked before the apply integrates anything (`checkParkedDeletes`); a client's parked ranges are retried only once its structs have moved past the lowest of them, so an apply that brings nothing for that client costs nothing for them.
 
+### Guarded queue
+
+With `Doc.SetGuardedParking`, what a judged apply parks waits in a second queue that no ordinary drain integrates and no state encode contains. Once its predecessors arrive it lands in a transaction of its own, after the observers of the commit that supplied them. The apply check judges that landing and can accept it, refuse items (`RefusedItemsError`), or hold it and name the messages to land one at a time (`HeldMessagesError`). Each message then has a check and a commit of its own, and a held one is offered again after another lands or is refused. The list of messages lives in memory only: it ends once nothing on it can land, and the check is asked again at the next landing. Structs are cut at a message's boundary only when a part of them lands or is refused alone.
+
+With `Doc.SetStagedReplay`, a judged frame that repeats structs of that queue does not replace them: they stay with the bytes that arrived first, and only the frame's other clocks are its own. Where those have no room, the frame goes in stages. What can go is checked and committed alone, what it made ready lands, and the rest is tried again, for as long as a clock that it waits for has arrived. The library keeps no part of the rest. The check of each part is told how much is left (`ApplyView.FramePart`) and what (`ApplyView.FrameRest`), as clock ranges and deletions without any content, so a caller that cannot store it refuses the part before it commits. The caller hands the ranges back when the sender repeats the frame. What the frame brings for them then belongs to the first message, whatever its content, and has a commit under that message's name. An apply that leaves a rest returns a `PartialApplyError`, which is neither a refusal of the frame nor `ErrPendingCap`: that error still means that nothing changed. The frame is decoded once, and its commits share one scan and split allowance.
+
+When a frame repeats a waiting message that has all it depends on and whose landing did not stand, `Doc.SetGuardedRetry` asks the caller before the frame is applied, whether or not the queue has room.
+If the caller answers true, every waiting message that has all it depends on is offered once, with its own check and commit.
+A panic of such a landing keeps all of the frame out, and what landed before the panic stays.
+The caller is told how often the queue has lost something, so that it can allow one retry for each connection and each such change.
+
+`Doc.SetGuardedRefusalNote` records a landing's permanent refusals after its commit log and before observers, while the document lock still protects the resulting state. The note's view expires when its callback returns; a callback panic is raised after the commit and lock release.
+
 ### DeleteSet
 
 Tracks deleted ranges as `map[ClientID][]DeleteRange{Clock, Len}`. Items are tombstoned (marked `Deleted = true`) rather than removed, keeping linked-list positions stable.
@@ -133,6 +146,10 @@ Lifecycle:
 5. Fire `observeDeep()` on each changed type and then its ancestors, in that order.
 6. Fire `afterTransaction`.
 7. Emit the binary update event for the transport layer, only for a transaction that adds or deletes something.
+
+With `Doc.SetCommitFacts`, a transaction also keeps what it inserted and deleted, as it was before the squash and the GC, for the commit note alone (`ApplyView.EachCommittedInsert`, `ApplyView.EachCommittedDelete`). The facts belong to that one transaction: a refused apply or drain takes its own back, and the commit drops them once the note has returned.
+
+With `Doc.SetDeleteOwners`, deletions that waited for their targets apply one owner at a time inside the same transaction, in the order the caller lists the owners. The library deletes each owner's clocks itself, between two read-only callbacks (`ApplyView.EachStepItem`), and the commit note reads the steps that stand (`ApplyView.EachDeleteStep`). A refused drain takes its steps back with its deletions.
 
 ### Doc
 

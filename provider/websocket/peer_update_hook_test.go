@@ -1,7 +1,9 @@
 package websocket_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strconv"
 	"sync"
@@ -545,4 +547,381 @@ func TestInteg_OnPeerUpdate_AnswerWaitsForAnApplyStillRunning(t *testing.T) {
 	require.True(t, ok, "no SyncStatus after the apply finished")
 	assert.Equal(t, uint64(1), flag)
 	assert.Equal(t, "slow", srv.GetDoc("room").GetText("t").ToString())
+}
+
+// landingFault is a room with space for one waiting struct, which client 8's "m"
+// takes until the page's "n" arrives. The page, client 7, typed "n" before the
+// "m" and "xy" after it. Its copy of the "m" reads "M", so a text that shows "M"
+// has lost the bytes that arrived first.
+type landingFault struct {
+	ts *httptest.Server
+	// room is the server's document, and seen has what other was sent.
+	room, seen *crdt.Doc
+	// editor is the page's connection and other client 8's.
+	editor, other *gws.Conn
+	// page is what client 7 has and author what client 8 has.
+	page, author *crdt.Doc
+	// n is the page's first update and everything all that it has.
+	n, everything []byte
+	// landing holds the func() error that checks a waiting message as it lands.
+	landing atomic.Value
+	// retries answers the room's Doc.SetGuardedRetry.
+	retries retryLimit
+}
+
+func newLandingFault(t *testing.T, hook ygws.PeerUpdateHook) *landingFault {
+	t.Helper()
+	f := &landingFault{seen: crdt.New(), page: crdt.New(crdt.WithClientID(7)), author: crdt.New(crdt.WithClientID(8))}
+	f.n = typed(f.page, "n")
+	m := f.typedAfterN(t, f.author, "m")
+	require.NoError(t, crdt.ApplyUpdateV1(f.page, f.typedAfterN(t, crdt.New(crdt.WithClientID(8)), "M"), nil))
+	typed(f.page, "xy")
+	f.everything = crdt.EncodeStateAsUpdateV1(f.page, nil)
+	f.landing.Store(func() error { return errCheckRefused })
+
+	srv, ts := hocuspocusServer(t, func(srv *ygws.Server) {
+		srv.MaxPendingItems = 1
+		srv.OnPeerUpdate = hook
+		srv.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
+			doc.SetApplyCheck(func(origin any, _ *crdt.ApplyView) error {
+				if _, landing := origin.(*crdt.GuardedLanding); landing {
+					return f.landing.Load().(func() error)()
+				}
+				return nil
+			})
+			doc.SetJudgedOrigins(func(any) bool { return true })
+			doc.SetGuardedParking(true)
+			doc.SetStagedReplay(func(any) []crdt.OwedPart { return nil })
+			doc.SetGuardedRetry(f.retries.retry)
+			return nil
+		}
+	})
+	f.ts = ts
+	f.other = hpDial(t, ts, "room", false, crdt.New())
+	f.editor = hpDial(t, ts, "room", false, crdt.New())
+	f.room = srv.GetDoc("room")
+	hpSend(t, f.other, "room", tagSync, ygsync.EncodeUpdate(m))
+	require.Equal(t, []uint64{1}, syncStatuses(t, f.other, "room"))
+	require.Equal(t, 1, f.room.PendingStats().Guarded)
+	return f
+}
+
+// typed adds s at the end of doc's text and returns the update of it.
+func typed(doc *crdt.Doc, s string) []byte {
+	text, before := doc.GetText("t"), doc.StateVector()
+	end := text.Len()
+	doc.Transact(func(txn *crdt.Transaction) { text.Insert(txn, end, s, nil) })
+	return crdt.EncodeStateAsUpdateV1(doc, before)
+}
+
+// typedAfterN gives doc the page's "n" and returns the update of s typed after it.
+func (f *landingFault) typedAfterN(t *testing.T, doc *crdt.Doc, s string) []byte {
+	t.Helper()
+	require.NoError(t, crdt.ApplyUpdateV1(doc, f.n, nil))
+	return typed(doc, s)
+}
+
+// retryLimit allows a retry once for each connection and progress, and keeps each
+// question that it was asked.
+type retryLimit struct {
+	mu    sync.Mutex
+	tried map[any]retryAsked
+	asked []retryAsked
+}
+
+// retryAsked is one question. Connection counts from 1 in the order in which the
+// connections first asked.
+type retryAsked struct {
+	Connection int
+	Progress   uint64
+	Allowed    bool
+}
+
+func (l *retryLimit) retry(origin any, progress uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.tried == nil {
+		l.tried = make(map[any]retryAsked)
+	}
+	last, again := l.tried[origin]
+	if !again {
+		last.Connection = len(l.tried) + 1
+	}
+	now := retryAsked{last.Connection, progress, !again || last.Progress != progress}
+	l.tried[origin] = now
+	l.asked = append(l.asked, now)
+	return now.Allowed
+}
+
+// take returns the questions since it was last called.
+func (l *retryLimit) take() []retryAsked {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	asked := l.asked
+	l.asked = nil
+	return asked
+}
+
+// reconnect ends the client's connection old and connects doc again as
+// @hocuspocus/provider does: it sends the state vector of doc, and answers the
+// room's with a SyncStep2 of all that the room does not have.
+func (f *landingFault) reconnect(t *testing.T, old *gws.Conn, doc *crdt.Doc) *gws.Conn {
+	t.Helper()
+	_ = old.Close()
+	conn := dialReadOnly(t, f.ts, "room", false)
+	hpSend(t, conn, "room", tagSync, ygsync.EncodeSyncStep1(doc))
+	for {
+		tag, body, err := hpRead(conn, "room", 2*time.Second)
+		require.NoError(t, err)
+		if tag != tagSync {
+			continue
+		}
+		answer, err := ygsync.ApplySyncMessage(doc, body, nil)
+		require.NoError(t, err)
+		if answer != nil {
+			hpSend(t, conn, "room", tagSync, answer)
+		}
+		kind, _, err := ygsync.ReadSyncMessage(body)
+		require.NoError(t, err)
+		if kind == ygsync.MsgSyncStep2 {
+			return conn
+		}
+	}
+}
+
+// catchUp applies to doc every sync message that conn was sent, and returns how
+// many there were.
+func catchUp(t *testing.T, conn *gws.Conn, doc *crdt.Doc) int {
+	t.Helper()
+	hpSend(t, conn, "room", tagPing, nil)
+	for n := 0; ; {
+		tag, body, err := hpRead(conn, "room", 2*time.Second)
+		require.NoError(t, err)
+		switch tag {
+		case tagPong:
+			return n
+		case tagSync:
+			_, err := ygsync.ApplySyncMessage(doc, body, nil)
+			require.NoError(t, err)
+			n++
+		}
+	}
+}
+
+// relayed is the text of what other was sent since it was last read, which it
+// also applies to seen.
+func (f *landingFault) relayed(t *testing.T) string {
+	t.Helper()
+	updates, _ := updatesUntilPong(t, f.other, "room")
+	replica := crdt.New()
+	for _, update := range updates {
+		require.NoError(t, crdt.ApplyUpdateV1(replica, update, nil))
+		require.NoError(t, crdt.ApplyUpdateV1(f.seen, update, nil))
+	}
+	return replica.GetText("t").ToString()
+}
+
+// A check that panics while the page's frame is applied leaves the page with text
+// that the room does not have, so the frame is not answered as saved. Where
+// nothing of it went in, the hook has not applied it, and the peer is closed as
+// after any refusal, whether the hook lets the panic through or not. Where a part
+// went in, the document returns an error, and the peer is answered as without a
+// hook. The page's next connection saves it all once the check passes.
+func TestInteg_OnPeerUpdate_AnApplyThatPanicsIsNotAnsweredAsSaved(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// nFirst sends the "n" before the frame, so that nothing of the frame can
+		// go in ahead of the "m".
+		nFirst, recovers bool
+		// wantCode is the close's, or 0 where the connection stays.
+		wantCode    int
+		wantRelayed string
+	}{
+		{name: "nothing of the frame is in", nFirst: true, wantCode: 4205},
+		{name: "nothing of the frame is in and the hook recovers", nFirst: true, recovers: true, wantCode: 4205},
+		{name: "the first part of the frame is in", wantRelayed: "n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newLandingFault(t, func(_ ygws.PeerUpdateInfo, apply func() error) error {
+				if tt.recovers {
+					defer func() { _ = recover() }()
+				}
+				return apply()
+			})
+			if tt.nFirst {
+				hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.n))
+				require.Equal(t, []uint64{1}, syncStatuses(t, f.editor, "room"))
+				require.Equal(t, "n", f.room.GetText("t").ToString())
+				require.Equal(t, 1, f.room.PendingStats().Guarded, "the refused landing leaves the message waiting")
+			}
+			f.relayed(t)
+			f.landing.Store(func() error { panic("the landing's check panics") })
+
+			hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.everything))
+			_ = f.editor.WriteMessage(gws.BinaryMessage, hpFrame("room", tagPing, nil))
+			statuses, closed := closeAfterStatuses(t, f.editor, "room")
+
+			require.Equal(t, []uint64{0}, statuses, "the room lacks what the page typed after the message")
+			if tt.wantCode == 0 {
+				assert.Nil(t, closed)
+			} else {
+				require.NotNil(t, closed, "the page sends the frame again only once it reconnects")
+				assert.Equal(t, tt.wantCode, closed.Code)
+			}
+			assert.Equal(t, "n", f.room.GetText("t").ToString())
+			assert.Equal(t, crdt.StateVector{7: 1}, f.room.StateVector())
+			assert.Equal(t, 1, f.room.PendingStats().Guarded, "the message still waits")
+			held, err := crdt.DocContainsUpdateV1(f.room, f.everything)
+			require.NoError(t, err)
+			assert.False(t, held, "the page has text to send again")
+			assert.Equal(t, tt.wantRelayed, f.relayed(t), "other peers are sent only what the room saved")
+
+			f.landing.Store(func() error { return nil })
+			again := hpDial(t, f.ts, "room", false, crdt.New())
+			hpSend(t, again, "room", tagSync, ygsync.EncodeUpdate(f.everything))
+			assert.Equal(t, []uint64{1}, syncStatuses(t, again, "room"))
+			assert.Equal(t, "nmxy", f.room.GetText("t").ToString())
+			assert.Zero(t, f.room.PendingStats().Guarded)
+			f.relayed(t)
+			assert.Equal(t, "nmxy", f.seen.GetText("t").ToString())
+		})
+	}
+}
+
+// The document also raises the panic of a check that runs once the update has
+// committed. The room has the update then, so it is answered and relayed as saved.
+func TestInteg_OnPeerUpdate_AnApplyThatPanicsAfterItsCommitIsAnsweredAsSaved(t *testing.T) {
+	f := newLandingFault(t, func(_ ygws.PeerUpdateInfo, apply func() error) error { return apply() })
+	f.landing.Store(func() error { panic("the landing's check panics") })
+
+	hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.n))
+
+	assert.Equal(t, []uint64{1}, syncStatuses(t, f.editor, "room"), "the connection stays")
+	assert.Equal(t, "n", f.room.GetText("t").ToString())
+	assert.Equal(t, 1, f.room.PendingStats().Guarded)
+	assert.Equal(t, "n", f.relayed(t))
+}
+
+// A message whose landing failed waits although the room has all that it needs. The
+// client reconnect repeats it, which has it tried again, whether or not the queue
+// has space for what the client typed since. The bytes that arrived first land, and
+// the page that stayed connected is sent all of it.
+func TestInteg_OnPeerUpdate_AClientReconnectLandsAMessageWhoseCheckFailed(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		limit int
+		// alone has client 8 reconnect, which has nothing but the message.
+		alone bool
+		text  string
+	}{
+		{"the message alone, a full queue", 1, true, "nm"},
+		{"the message alone, spare space", 8, true, "nm"},
+		{"new text after it, a full queue", 1, false, "nmxy"},
+		{"new text after it, spare space", 8, false, "nmxy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newLandingFault(t, func(_ ygws.PeerUpdateInfo, apply func() error) error { return apply() })
+			f.room.SetMaxPendingItems(tt.limit)
+			hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.n))
+			require.Equal(t, []uint64{1}, syncStatuses(t, f.editor, "room"))
+			require.Equal(t, "n", f.room.GetText("t").ToString())
+			require.Equal(t, 1, f.room.PendingStats().Guarded)
+			require.Empty(t, f.retries.take())
+			f.landing.Store(func() error { return nil })
+			old, doc, stays := f.editor, f.page, f.other
+			if tt.alone {
+				old, doc, stays = f.other, f.author, f.editor
+			}
+
+			again := f.reconnect(t, old, doc)
+
+			assert.Equal(t, []uint64{1}, syncStatuses(t, again, "room"))
+			assert.Equal(t, []retryAsked{{1, 0, true}}, f.retries.take())
+			assert.Equal(t, tt.text, f.room.GetText("t").ToString())
+			assert.Zero(t, f.room.PendingStats().Guarded)
+			seen := crdt.New()
+			require.NoError(t, crdt.ApplyUpdateV1(seen, f.n, nil))
+			catchUp(t, stays, seen)
+			assert.Equal(t, tt.text, seen.GetText("t").ToString())
+		})
+	}
+}
+
+// After the close with 4205, all of the frame is in the room or waits there. The
+// client reconnect sends again what waits, which lands it all.
+func TestInteg_OnPeerUpdate_AClientReconnectAfterAPanicSavesTheWholeFrame(t *testing.T) {
+	for _, limit := range []int{2, 8} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			f := newLandingFault(t, func(_ ygws.PeerUpdateInfo, apply func() error) error { return apply() })
+			f.room.SetMaxPendingItems(limit)
+			f.landing.Store(func() error { panic("the landing's check panics") })
+			hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.everything))
+			_ = f.editor.WriteMessage(gws.BinaryMessage, hpFrame("room", tagPing, nil))
+			statuses, closed := closeAfterStatuses(t, f.editor, "room")
+			require.Equal(t, []uint64{0}, statuses)
+			require.NotNil(t, closed)
+			require.Equal(t, 4205, closed.Code)
+			require.Equal(t, 2, f.room.PendingStats().Guarded)
+			require.Empty(t, f.retries.take())
+			f.landing.Store(func() error { return nil })
+
+			again := f.reconnect(t, f.editor, f.page)
+
+			assert.Equal(t, []uint64{1}, syncStatuses(t, again, "room"))
+			assert.Equal(t, []retryAsked{{1, 0, true}}, f.retries.take())
+			assert.Equal(t, "nmxy", f.room.GetText("t").ToString())
+			assert.Zero(t, f.room.PendingStats().Guarded)
+		})
+	}
+}
+
+// A retry offers each waiting message that is ready. One that lands before the
+// landing of another panics stays in the room, and the other page is sent it and
+// nothing of the refused frame.
+func TestInteg_OnPeerUpdate_AMessageThatLandsBeforeAPanicIsRelayed(t *testing.T) {
+	f := newLandingFault(t, func(_ ygws.PeerUpdateInfo, apply func() error) error { return apply() })
+	f.room.SetMaxPendingItems(8)
+	k := f.typedAfterN(t, crdt.New(crdt.WithClientID(9)), "k")
+	hpSend(t, f.other, "room", tagSync, ygsync.EncodeUpdate(k))
+	require.Len(t, syncStatuses(t, f.other, "room"), 1)
+	hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.n))
+	require.Equal(t, []uint64{1}, syncStatuses(t, f.editor, "room"))
+	require.Equal(t, 2, f.room.PendingStats().Guarded)
+	require.Equal(t, 1, catchUp(t, f.other, f.seen))
+	message := func(client crdt.ClientID) crdt.GuardedMessage {
+		return crdt.GuardedMessage{ID: client, Ranges: map[crdt.ClientID][]crdt.ClockRange{client: {{Clock: 0, Len: 1}}}}
+	}
+	var checks atomic.Int32
+	f.landing.Store(func() error {
+		switch checks.Add(1) {
+		case 1:
+			return &crdt.HeldMessagesError{Messages: []crdt.GuardedMessage{message(8), message(9)}}
+		case 2:
+			return nil
+		}
+		panic("the landing's check panics")
+	})
+
+	again := f.reconnect(t, f.editor, f.page)
+	_ = again.WriteMessage(gws.BinaryMessage, hpFrame("room", tagPing, nil))
+	statuses, closed := closeAfterStatuses(t, again, "room")
+
+	require.Equal(t, []uint64{0}, statuses)
+	require.NotNil(t, closed)
+	assert.Equal(t, 4205, closed.Code)
+	assert.Equal(t, int32(3), checks.Load())
+	assert.Equal(t, []retryAsked{{1, 0, true}}, f.retries.take())
+	assert.Equal(t, "nm", f.room.GetText("t").ToString())
+	assert.Equal(t, 1, f.room.PendingStats().Guarded)
+	assert.Equal(t, 1, catchUp(t, f.other, f.seen))
+	assert.Equal(t, "nm", f.seen.GetText("t").ToString())
+	assert.Equal(t, f.room.StateVector(), f.seen.StateVector())
+	assert.Zero(t, f.seen.PendingStats().Items)
+
+	last := f.reconnect(t, again, f.page)
+	assert.Equal(t, []uint64{1}, syncStatuses(t, last, "room"))
+	assert.Empty(t, f.retries.take(), "the page does not repeat the message that still waits")
+	assert.Equal(t, "nmxy", f.room.GetText("t").ToString())
+	catchUp(t, f.other, f.seen)
+	assert.Equal(t, "nmxy", f.seen.GetText("t").ToString())
 }
