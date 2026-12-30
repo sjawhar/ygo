@@ -273,7 +273,8 @@ func TestUnit_Transaction_ParkRecordKeepsItsSize(t *testing.T) {
 	// Two of the 33 are the pointer to a staged frame and the one to what commit
 	// callbacks and guarded landings keep.
 	require.Equal(t, 33*word, unsafe.Sizeof(Transaction{}))
-	require.Equal(t, 13*word, unsafe.Sizeof(StructStore{}))
+	// One of the 14 is the count of the store's appends (StructStore.appended).
+	require.Equal(t, 14*word, unsafe.Sizeof(StructStore{}))
 }
 
 func TestUnit_Transaction_OnlyCommitFactsCostAnAllocation(t *testing.T) {

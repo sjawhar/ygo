@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ func forgetOrder(d *Doc) {
 func randomLandings(seed uint64, step func(*Doc)) []string {
 	rng := rand.New(rand.NewPCG(seed, 1))
 	d := newJudgedParkingDoc()
+	d.clientID = 99 // the trace holds the encoded document
 	trace := []string{}
 	note := func(format string, a ...any) { trace = append(trace, fmt.Sprintf(format, a...)) }
 
@@ -304,6 +306,9 @@ type manyMessages struct {
 	of   func(n int) (parked []byte, messages []GuardedMessage)
 	// refused is whether the check refuses every message.
 	refused bool
+	// clients is whether each message is of a client of its own. Every
+	// transaction copies the document's state vector, so its bytes grow with them.
+	clients bool
 }
 
 func typedMessages(n int) ([]byte, []GuardedMessage) {
@@ -346,10 +351,10 @@ func separateMessages(n int) ([]byte, []GuardedMessage) {
 }
 
 var manyMessageShapes = []manyMessages{
-	{"typed by one client", typedMessages, false},
-	{"each after the one before", chainedMessages, false},
-	{"listed backwards", backwards(chainedMessages), false},
-	{"each refused", separateMessages, true},
+	{"typed by one client", typedMessages, false, false},
+	{"each after the one before", chainedMessages, false, true},
+	{"listed backwards", backwards(chainedMessages), false, true},
+	{"each refused", separateMessages, true, true},
 }
 
 // waits is a document in which n messages wait for landingSupply alone.
@@ -375,27 +380,33 @@ func (m manyMessages) waits(tb testing.TB, n int) *Doc {
 }
 
 // A page can let very many messages wait, so one message's landing or refusal
-// must not cost more for the others that wait beside it. The count of
-// allocations says so on any machine, which a time does not.
+// must not cost more for the others that wait beside it. What it allocates says
+// so on any machine, which a time does not.
 func TestUnit_HeldMessagesError_ALandingCostsTheSameBesideManyMessages(t *testing.T) {
 	const few, many = 100, 1000
 	supply := landingSupply()
 	for _, shape := range manyMessageShapes {
 		t.Run(shape.name, func(t *testing.T) {
-			perMessage := func(n int) float64 {
-				docs := []*Doc{shape.waits(t, n), shape.waits(t, n)}
-				allocs := testing.AllocsPerRun(1, func() {
-					d := docs[0]
-					docs = docs[1:]
-					if err := ApplyUpdateV1(d, supply, "load"); err != nil || d.PendingStats().Guarded != 0 {
-						t.Fatalf("%v, and %d structs still wait", err, d.PendingStats().Guarded)
-					}
-				})
-				return allocs / float64(n)
+			perMessage := func(n int) (allocs, bytes float64) {
+				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+				var before, after runtime.MemStats
+				// The first run is not counted: it fills what later ones reuse.
+				for _, d := range []*Doc{shape.waits(t, n), shape.waits(t, n)} {
+					runtime.ReadMemStats(&before)
+					err := ApplyUpdateV1(d, supply, "load")
+					runtime.ReadMemStats(&after)
+					require.NoError(t, err)
+					require.Zero(t, d.PendingStats().Guarded)
+				}
+				return float64(after.Mallocs-before.Mallocs) / float64(n), float64(after.TotalAlloc-before.TotalAlloc) / float64(n)
 			}
-			beside, besideMany := perMessage(few), perMessage(many)
-			t.Logf("allocations for each message: %.0f of %d, %.0f of %d", beside, few, besideMany, many)
-			assert.Less(t, besideMany, 1.5*beside)
+			allocs, bytes := perMessage(few)
+			manyAllocs, manyBytes := perMessage(many)
+			t.Logf("for each message: %.0f allocations and %.0f bytes of %d, %.0f and %.0f of %d", allocs, bytes, few, manyAllocs, manyBytes, many)
+			assert.Less(t, manyAllocs, 1.5*allocs)
+			if !shape.clients {
+				assert.Less(t, manyBytes, 1.5*bytes)
+			}
 		})
 	}
 }
