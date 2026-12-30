@@ -40,7 +40,7 @@ func TestUnit_GuardedLandingParity_StagedReplayLeavesTheRestWithThePage(t *testi
 			assert.Equal(t, map[crdt.ClientID][]crdt.ClockRange{10: {{Clock: 1, Len: 2}}}, partial.Rest)
 			assert.Equal(t, c.raised, partial.Panic)
 			if !c.panics {
-				assert.ErrorIs(t, errs[2], crdt.ErrPendingCap)
+				require.ErrorIs(t, errs[2], crdt.ErrPendingCap)
 			}
 
 			steps, _ = parityTrace(t, c.panics, true, staged)

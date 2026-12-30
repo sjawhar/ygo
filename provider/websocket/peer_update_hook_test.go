@@ -325,7 +325,7 @@ func TestInteg_OnPeerUpdate_RoomRefusalThroughApplyKeepsTheConnection(t *testing
 
 	hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(parkingUpdate(t, 5)))
 	assert.Equal(t, []uint64{0}, syncStatuses(t, conn, "room"), "the connection stays")
-	assert.Error(t, applyErr)
+	require.Error(t, applyErr)
 }
 
 // Once apply has succeeded the update is in the room, so it is broadcast and

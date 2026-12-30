@@ -117,7 +117,7 @@ func TestUnit_Doc_SetGuardedRefusalNoteCoversARefusedRoot(t *testing.T) {
 	judgedApply(t, d, privateContainerUpdate("private"), "load")
 
 	assert.Equal(t, []ID{{Client: 2}}, noted)
-	assert.ErrorIs(t, cause, ErrRootNotAllowed)
+	require.ErrorIs(t, cause, ErrRootNotAllowed)
 }
 
 // Only structs that are dropped for good are noted.

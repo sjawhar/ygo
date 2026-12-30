@@ -584,7 +584,7 @@ func TestUnit_HeldMessagesError_RefusesAnApplyThatIsNoLanding(t *testing.T) {
 	held := &HeldMessagesError{Messages: []GuardedMessage{messageA}}
 	d.SetApplyCheck(func(any, *ApplyView) error { return held })
 	requireCheckRefused(t, ApplyUpdateV1(d, landingSupply(), "page"), held)
-	assert.ErrorIs(t, held, ErrApplyCheck)
+	require.ErrorIs(t, held, ErrApplyCheck)
 	assert.Contains(t, held.Error(), "1 message")
 	assert.Zero(t, d.PendingStats().Guarded)
 }

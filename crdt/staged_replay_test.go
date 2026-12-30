@@ -118,8 +118,8 @@ func requirePartial(t *testing.T, err error) *PartialApplyError {
 	t.Helper()
 	var partial *PartialApplyError
 	require.ErrorAs(t, err, &partial)
-	assert.NotErrorIs(t, err, ErrPendingCap)
-	assert.NotErrorIs(t, err, ErrInvalidUpdate)
+	require.NotErrorIs(t, err, ErrPendingCap)
+	require.NotErrorIs(t, err, ErrInvalidUpdate)
 	return partial
 }
 
@@ -241,7 +241,7 @@ func TestUnit_StagedReplay_ALandingThatDoesNotStandLeavesAPartialApply(t *testin
 
 			assert.Equal(t, c.rest, partial.Rest)
 			assert.Empty(t, partial.Deletes)
-			assert.NoError(t, partial.Err)
+			require.NoError(t, partial.Err)
 			assert.Equal(t, c.panicked, partial.Panic)
 			assert.Equal(t, []string{`check <nil>#0 "n" left=1+0`, `note <nil>#0 "n" owes 10:1+2`},
 				slices.DeleteFunc(r.taken(), func(line string) bool {
@@ -312,14 +312,14 @@ func TestUnit_StagedReplay_ACheckThatHasNoRoomForTheRest(t *testing.T) {
 	err := r.page(fullResend())
 	require.ErrorIs(t, err, ErrPendingCap)
 	var partial *PartialApplyError
-	assert.False(t, errors.As(err, &partial))
+	require.NotErrorAs(t, err, &partial)
 	assert.Empty(t, r.text())
 	assert.Empty(t, r.owed)
 	assert.Equal(t, 1, r.PendingStats().Guarded)
 
 	r.judge = at(1)
 	partial = requirePartial(t, r.page(fullResend()))
-	assert.ErrorIs(t, partial.Err, ErrPendingCap)
+	require.ErrorIs(t, partial.Err, ErrPendingCap)
 	assert.Equal(t, map[ClientID][]ClockRange{10: {{1, 2}}}, partial.Rest)
 	assert.Equal(t, "nm", r.text())
 	require.Len(t, r.owed, 1)
@@ -809,7 +809,7 @@ func TestUnit_StagedReplay_PartsShareTheFramesAllowance(t *testing.T) {
 
 			r = room(c.needs - 1)
 			partial := requirePartial(t, r.page(c.frame))
-			assert.ErrorIs(t, partial.Err, c.refuse)
+			require.ErrorIs(t, partial.Err, c.refuse)
 			assert.Equal(t, c.rest, partial.Rest)
 			assert.Equal(t, c.still, partial.Deletes)
 			assert.Equal(t, c.part, r.text())
@@ -1092,7 +1092,7 @@ func TestUnit_StagedReplay_ACallbackThatPanicsRefusesTheFrame(t *testing.T) {
 			err := r.page(fullResend())
 
 			require.ErrorIs(t, err, ErrInvalidUpdate)
-			assert.NotErrorIs(t, err, ErrPendingCap)
+			require.NotErrorIs(t, err, ErrPendingCap)
 			assert.Empty(t, r.taken())
 			assert.Equal(t, "n", r.text())
 			assert.Equal(t, 1, r.PendingStats().Guarded)
@@ -1123,7 +1123,7 @@ func TestUnit_ApplyView_AFramesPartEndsWithItsCallback(t *testing.T) {
 }
 
 func TestUnit_PartialApplyError_SaysWhyTheRestIsNotKept(t *testing.T) {
-	assert.ErrorContains(t, &PartialApplyError{}, "no room")
-	assert.ErrorContains(t, &PartialApplyError{Err: errCheckRefused}, errCheckRefused.Error())
-	assert.ErrorContains(t, &PartialApplyError{Err: errCheckRefused, Panic: "boom"}, "boom")
+	require.ErrorContains(t, &PartialApplyError{}, "no room")
+	require.ErrorContains(t, &PartialApplyError{Err: errCheckRefused}, errCheckRefused.Error())
+	require.ErrorContains(t, &PartialApplyError{Err: errCheckRefused, Panic: "boom"}, "boom")
 }
