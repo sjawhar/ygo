@@ -762,8 +762,9 @@ func (d *Doc) waitingNear(client ClientID, r ClockRange) []ClockRange {
 // clocksMissing is ranges, which are in order, without the clocks of client that d
 // holds in its store or its guarded queue.
 func (d *Doc) clocksMissing(client ClientID, ranges []ClockRange) []ClockRange {
-	var missing []ClockRange
-	for _, r := range subtractRanges(ranges, []ClockRange{{0, d.store.NextClock(client)}}) {
+	ahead := subtractRanges(ranges, []ClockRange{{0, d.store.NextClock(client)}})
+	missing := make([]ClockRange, 0, len(ahead))
+	for _, r := range ahead {
 		missing = append(missing, subtractRanges([]ClockRange{r}, d.waitingNear(client, r))...)
 	}
 	return missing

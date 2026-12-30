@@ -357,12 +357,11 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 		if len(fresh) == 0 {
 			continue
 		}
-		var combined []*Item
+		combined := make([]*Item, 0, len(held)+len(fresh))
 		if end := endOf(held); end > 0 && !slices.ContainsFunc(fresh, func(it *Item) bool { return it.ID.Clock < end }) {
 			// A keystroke behind a long queue does not read it.
-			combined = slices.Concat(held, dedupClientStructs(slices.Clone(fresh)))
+			combined = append(append(combined, held...), dedupClientStructs(slices.Clone(fresh))...)
 		} else {
-			combined = make([]*Item, 0, len(held)+len(fresh))
 			for _, it := range held {
 				if overlap {
 					copy := *it

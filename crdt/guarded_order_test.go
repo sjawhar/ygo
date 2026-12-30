@@ -37,11 +37,12 @@ func randomLandings(seed uint64, step func(*Doc)) []string {
 		clients[i] = ClientID(10 + i)
 	}
 	clocks := make(map[ClientID]uint64)
-	refs := []ID{{Client: 5}, {Client: 5}, {Client: 6}, {Client: 7}}
+	structs := 5 + rng.IntN(25)
+	refs := append(make([]ID, 0, 4+structs), ID{Client: 5}, ID{Client: 5}, ID{Client: 6}, ID{Client: 7})
 	var types []ID
 	var now, later []*Item
 	stopped := make(map[ClientID]bool)
-	for range 5 + rng.IntN(25) {
+	for range structs {
 		client := clients[rng.IntN(len(clients))]
 		it := &Item{ID: ID{Client: client, Clock: clocks[client]}}
 		it.Content = NewContentString([]string{"a", "bcd", "\U0001F600e", "fg"}[rng.IntN(4)])
@@ -354,8 +355,8 @@ func separateMessages(n int) ([]byte, []GuardedMessage) {
 // one before it of that message too, which can then only land a struct at a time.
 func besideOne(inTurn, clients bool) func(int) ([]byte, []GuardedMessage) {
 	return func(n int) ([]byte, []GuardedMessage) {
-		items := []*Item{}
-		messages := []GuardedMessage{{ID: "one", Ranges: make(map[ClientID][]ClockRange)}}
+		items := make([]*Item, 0, 2*n)
+		messages := append(make([]GuardedMessage, 0, 1+n), GuardedMessage{ID: "one", Ranges: make(map[ClientID][]ClockRange)})
 		of := func(i int) ID {
 			if clients {
 				return ID{Client: ClientID(100_000 + i)}
@@ -442,7 +443,7 @@ func TestUnit_HeldMessagesError_ALandingCostsTheSameBesideManyMessages(t *testin
 			t.Logf("for each message: %.0f allocations and %.0f bytes of %d, %.0f and %.0f of %d", allocs, bytes, few, manyAllocs, manyBytes, many)
 			assert.Less(t, manyAllocs, 1.5*allocs)
 			if !shape.clients {
-				assert.Less(t, manyBytes, 1.5*bytes)
+				assert.Less(t, manyBytes, 1.25*bytes)
 			}
 		})
 	}

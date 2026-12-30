@@ -446,8 +446,7 @@ func TestUnit_Doc_SetDeleteOwners_AStepCostsTheSameBesideManyOwners(t *testing.T
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			perOwner := func(n int) (allocs, bytes float64) {
-				var items []*Item
-				var owners []DeleteOwner
+				items, owners := make([]*Item, 0, 2*n), make([]DeleteOwner, 0, n)
 				ranges := map[ClientID][]DeleteRange{}
 				for i := range n {
 					at := shape.at(i)

@@ -260,8 +260,7 @@ func TestUnit_StagedReplay_PartsThatWaitForEachOtherAreNotReadOverAndOver(t *tes
 func TestUnit_StagedReplay_ANewSlotIsNotOfferedToEveryPart(t *testing.T) {
 	const n = 200
 	at := func(client ClientID, i int) ID { return ID{Client: client, Clock: uint64(i)} }
-	var waiting, frame []*Item
-	var owed []OwedPart
+	waiting, frame, owed := make([]*Item, 0, n), make([]*Item, 0, 2*n+2), make([]OwedPart, 0, n+n/2)
 	for i := range n / 2 {
 		client := ClientID(100 + i)
 		frame = append(frame, follows(at(client, 0), at(99, 0), "w"), follows(at(client, 1), at(98, 0), "w"))
@@ -298,8 +297,7 @@ func TestUnit_StagedReplay_ANewSlotIsNotOfferedToEveryPart(t *testing.T) {
 func TestUnit_StagedReplay_ASearchInVainCountsAgainstTheLimit(t *testing.T) {
 	const n, kept = 200, 3
 	at := func(client ClientID, i int) ID { return ID{Client: client, Clock: uint64(i)} }
-	var waiting, frame []*Item
-	var owed []OwedPart
+	waiting, frame, owed := make([]*Item, 0, kept), make([]*Item, 0, 3*n), make([]OwedPart, 0, 2*n)
 	apart := func(ranges int) (deletes []DeleteRange, clocks []ClockRange) {
 		for i := range uint64(ranges) {
 			deletes, clocks = append(deletes, DeleteRange{Clock: 2 * i, Len: 1}), append(clocks, ClockRange{2 * i, 1})
@@ -419,11 +417,11 @@ func TestUnit_FirstOwners_GivesEachClockToTheFirstPartThatNamesIt(t *testing.T) 
 	const clocks = 24
 	r := rand.New(rand.NewPCG(7, 364))
 	for range 5000 {
-		var named []owedAt
+		named := make([]owedAt, r.IntN(9))
 		want := slices.Repeat([]int{-1}, clocks)
-		for range r.IntN(9) {
+		for i := range named {
 			o := owedAt{ClockRange{r.Uint64N(clocks - 6), 1 + r.Uint64N(6)}, r.IntN(4)}
-			named = append(named, o)
+			named[i] = o
 			for clock := o.Clock; clock < o.end(); clock++ {
 				if want[clock] < 0 || o.part < want[clock] {
 					want[clock] = o.part
