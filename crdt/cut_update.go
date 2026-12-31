@@ -31,23 +31,12 @@ func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byt
 	}
 	take := make(map[ClientID][]*Item)
 	for client, items := range all {
-		ranges := slices.Clone(from[client])
-		slices.SortFunc(ranges, func(a, b ClockRange) int { return cmp.Compare(a.Clock, b.Clock) })
-		normalized := ranges[:0]
-		for _, r := range ranges {
+		for _, r := range from[client] {
 			if _, err := structEnd(r.Clock, r.Len); err != nil {
 				return nil, nil, err
 			}
-			if r.Len == 0 {
-				continue
-			}
-			if n := len(normalized); n > 0 && r.Clock <= normalized[n-1].Clock+normalized[n-1].Len {
-				last := &normalized[n-1]
-				last.Len = max(last.Clock+last.Len, r.Clock+r.Len) - last.Clock
-			} else {
-				normalized = append(normalized, r)
-			}
 		}
+		normalized := mergeRanges(from[client])
 		var left []*Item
 		at := 0
 		for _, item := range items {
@@ -86,16 +75,53 @@ func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byt
 	return encodeCutStoreV1(all, ds), encodeStructStoreV1(take, newDeleteSet(), nil), nil
 }
 
+// mergeRanges is ranges in clock order, with those that overlap or touch joined
+// and the empty ones left out. The end of each must be a clock.
+func mergeRanges(ranges []ClockRange) []ClockRange {
+	sorted := slices.Clone(ranges)
+	slices.SortFunc(sorted, func(a, b ClockRange) int { return cmp.Compare(a.Clock, b.Clock) })
+	merged := sorted[:0]
+	for _, r := range sorted {
+		if r.Len == 0 {
+			continue
+		}
+		if n := len(merged); n > 0 && r.Clock <= merged[n-1].Clock+merged[n-1].Len {
+			last := &merged[n-1]
+			last.Len = max(last.Clock+last.Len, r.Clock+r.Len) - last.Clock
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
 // splitCutItem splits a decoded, unintegrated struct without touching any
 // document. The right half inherits its parent through the left half's ID.
 func splitCutItem(item *Item, offset uint64) *Item {
 	right := *item
-	right.Content = item.Content.Splice(offset)
+	right.Content = spliceDecoded(item.Content, offset)
 	right.ID.Clock += offset
 	if !item.isGCOrphan() {
 		right.Origin = &ID{Client: item.ID.Client, Clock: right.ID.Clock - 1}
 	}
 	return &right
+}
+
+// spliceDecoded is c.Splice(offset) at the cost of what is before offset. Splice
+// copies the values behind it, so an array that is cut at each of its values would be
+// copied as often as it is long. The right half keeps the array that was cut alive.
+func spliceDecoded(c Content, offset uint64) Content {
+	switch c := c.(type) {
+	case *ContentAny:
+		right := &ContentAny{c.Vals[offset:]}
+		c.Vals = slices.Clone(c.Vals[:offset])
+		return right
+	case *ContentJSON:
+		right := &ContentJSON{c.Vals[offset:]}
+		c.Vals = slices.Clone(c.Vals[:offset])
+		return right
+	}
+	return c.Splice(offset)
 }
 
 // encodeCutStoreV1 also writes leading and trailing skips. The ordinary merge

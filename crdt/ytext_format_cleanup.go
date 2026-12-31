@@ -146,6 +146,7 @@ func (d *Doc) formattingCleanupLocked(remote *Transaction) (phase2 func([]byte),
 		beforeState: d.store.StateVector(),
 		changed:     make(map[*abstractType]changedType, 1),
 		ctx:         context.Background(),
+		extras:      d.newTransactionExtras(),
 	}
 	func() {
 		defer func() { panicked = recover() }()

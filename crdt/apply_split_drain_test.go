@@ -530,13 +530,16 @@ func TestUnit_AllowedRoots_AParkedWriteKeepsItsOwnSendersPermissions(t *testing.
 			doc := budgetDoc(t, base)
 			doc.GetText("public") // the one root this sender may write under
 
-			doc.SetAllowedRoots(func(any) []string { return []string{"public"} })
+			allowed := []string{"public"}
+			doc.SetAllowedRoots(func(any) []string { return allowed })
 			if err := applyEither(t, doc, forgedChildUpdate("forged"), v2); err != nil {
 				t.Fatalf("the parking write was refused at park: %v", err)
 			}
 			if got := doc.PendingStats().Items; got != 1 {
 				t.Fatalf("%d structs parked, want the one the sender wrote", got)
 			}
+
+			allowed[0] = "private" // the slice is the caller's again
 
 			// A trusted peer brings the container, under a list that allows
 			// the private root. The drain must not take the forged write

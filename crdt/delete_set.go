@@ -234,13 +234,18 @@ func retryPendingDs(txn *Transaction) {
 		return
 	}
 	slices.SortFunc(ready.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
-	store.parkDeletes(ready.applyToPartial(txn))
+	store.parkDeletes(txn.applyOwnedDeletes(ready))
 }
 
 // applyDecodedDeleteSet parks the ranges it cannot apply only when the decode
 // succeeded, since Yjs readAndApplyDeleteSet drops them when it throws partway.
 func applyDecodedDeleteSet(txn *Transaction, ds DeleteSet, err error) error {
-	unresolvable := ds.applyToPartial(txn)
+	var unresolvable DeleteSet
+	if txn.applyJournal() == nil {
+		unresolvable = txn.applyOwnedDeletes(ds)
+	} else {
+		unresolvable = ds.applyToPartial(txn)
+	}
 	if err != nil {
 		return wrapUpdateErr(err)
 	}

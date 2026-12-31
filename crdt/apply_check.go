@@ -49,6 +49,8 @@ type applyViewState struct {
 	txn      atomic.Pointer[Transaction]
 	drain    bool
 	checking bool
+	noting   bool           // the commit note's
+	step     *deleteStepRun // set in the callbacks of an owner's step
 }
 
 func newApplyView(doc *Doc, txn *Transaction, drain bool) *ApplyView {
@@ -165,6 +167,16 @@ func (v *ApplyView) EncodeStateAsUpdateV1() []byte {
 // StateVector returns a copy of the document's state vector.
 func (v *ApplyView) StateVector() StateVector {
 	return v.liveDoc().store.StateVector()
+}
+
+// Clock returns the next clock the document lacks for client, as StateVector
+// holds it, and 0 for a client it holds nothing of. It copies no vector.
+//
+// It counts every struct, a GC struct included, which has no content and which
+// EachInserted and EachCommittedInsert leave out. A caller that waits for a
+// clock to arrive must ask for it here.
+func (v *ApplyView) Clock(client ClientID) uint64 {
+	return v.liveDoc().store.NextClock(client)
 }
 
 func (v *ApplyView) liveDoc() *Doc {

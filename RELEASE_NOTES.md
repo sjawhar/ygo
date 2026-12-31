@@ -1,3 +1,71 @@
+## v1.55.1-inserted-journal
+
+Judged applies can inspect every insertion, including content under unopened roots, through `ApplyView.EachInserted`.
+Keyed entries expose all their values through `InsertedItem.Values`, while the existing `Content` field keeps its final-value behavior.
+`Values` is a slice, so two `InsertedItem` values can no longer be compared with `==`, and one can no longer be a map key.
+
+`ApplyView.EachDeleted` reports only content newly deleted by the current judged apply, before garbage collection, and identifies content that the same apply inserted.
+`ApplyView.EachPendingDelete` reports the document's waiting deletion ranges, including during guarded landing.
+The views are read-only and valid only inside the apply check.
+The new iterators use the existing apply records and do not scan the document's old content.
+
+`Doc.SetCommitFacts(true)` retains immutable insertion and deletion content for the commit note.
+`ApplyView.EachCommittedInsert` and `ApplyView.EachCommittedDelete` include local writes, remote applies, guarded landings and their drains.
+Facts retain inserted-then-deleted and overwritten content through collection and merges; a refused apply or drain contributes no facts.
+These visitors are read-only and valid only during the commit note.
+The option is off by default and records only the items that the transaction changes, without a document scan or a state-vector copy.
+`ApplyView.Clock(client)` reads one client's next missing clock under the view's existing lock.
+
+A guarded landing's check can return `HeldMessagesError` with ordered `GuardedMessage` ranges to request separate message landings.
+`GuardedLanding.Message` identifies the original group in each subsequent check and commit.
+Each group retains all its clients and exact clock ranges; dependency readiness determines which can land first.
+Other groups remain guarded without a refusal and are retried while progress is possible.
+An attempt taken back for this selection publishes no commit or observer effects.
+Without a selection request, ready content still lands in one transaction.
+
+`Doc.SetDeleteOwners` applies ready waiting deletions one original owner at a time inside the same transaction.
+The caller lists owners in arrival order; the first owner of an overlapping clock receives it.
+Read-only callbacks measure each step through `ApplyView.EachStepItem`, and the commit note reads the steps through `ApplyView.EachDeleteStep`.
+A refused apply or drain contributes none of its steps.
+With refused-drain discard enabled, discarded waiting deletions have no later step.
+
+`Doc.SetGuardedRefusalNote` runs under the document lock after the landing's commit note and log row, before another transaction can start.
+It also reports a landing that only refuses, which has no commit note or log row.
+A held message, an error that refuses no item, or a failed attempt taken back for retry contributes no refusal note.
+The callback's read-only view expires when it returns; `OnGuardedRefused` still runs outside the lock.
+
+`Doc.SetStagedReplay` opts judged frames into applying the parts that fit while retaining each guarded struct's first bytes and original message.
+The caller supplies `OwedPart` ranges for earlier messages whose senders still hold content.
+The library stores no copy or digest of that sender-held content.
+Each resend is attributed by its ranges, and the caller judges its actual content with the facts of the original message.
+A part that the frame brings nothing of is reported as complete only once the document holds every clock that the part names, also a clock that an earlier part names too.
+`ApplyView.FramePart` and `ApplyView.FrameRest` expose those ranges during the check and commit note, so the caller can refuse a prefix before it commits if its remaining descriptor cannot fit.
+One frame is decoded once, and its commits share the apply's scan and split budgets.
+
+An apply that commits a prefix and leaves a rest returns `PartialApplyError`.
+It reports the remaining struct and deletion ranges and any underlying error or panic.
+It never matches `ErrPendingCap`, whose meaning remains that the apply changed nothing.
+When the apply returns, each struct and each deletion that the frame brought is in one place: the document has it or keeps it waiting, or the error names it.
+So a frame also gets this error where a landing refuses for good what the frame brought or repeats, also where another connection had it wait after the frame arrived; the error's `Rest` names it.
+What the frame committed is in the update that `ApplyUpdateV1Held` returns with the error, for the relay to the other peers.
+A message that only waits can take the queue's last place from one that has more to bring, and each resend of that frame then leaves a rest until what the message waits for arrives.
+A frame whose messages wait for each other so often that the document would read it over and over stops with `ErrStagedReads` as the error's `Err`, and a resend goes on from there.
+The sender must retain its rest until a later acknowledgement saves it.
+
+A guarded message whose landing check fails stays in the queue, although the document has all that it depends on.
+`Doc.SetGuardedRetry` sets a callback that is asked when a frame repeats such a message, whether the rest of the frame has room, has none or waits already.
+If it answers true, every waiting message that has all it depends on is offered once before the frame is applied, each with its own check and commit.
+The callback receives a number that grows whenever something leaves the guarded queue. One transaction can add more than one to it, so only a difference has a meaning.
+Answer true once for each connection and counter value, or each repeat of the frame costs a check.
+It runs under the document lock and must not call document methods.
+If the landing's check panics, so does the apply, and nothing of the frame is applied.
+
+With `Server.OnPeerUpdate`, a peer whose update's apply panics is answered that it is saved only where the room holds all of it.
+Otherwise the peer is closed with 4205 and sends the update again when it reconnects.
+
+Deletion views preserve the content held before later splits in the same apply, including a parent cascade followed by a redundant deletion through a surrogate pair.
+A checked apply that is taken back also restores a surrogate pair it split, while committed splits retain the existing Yjs behavior.
+
 ## v1.55.1-judged-applies
 
 This member adds opt-in judged origins and guarded parking. There is no Yjs

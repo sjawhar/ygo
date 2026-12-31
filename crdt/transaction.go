@@ -83,6 +83,9 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
+	// frame is the frame that this transaction applies a part of
+	// (Doc.SetStagedReplay).
+	frame *stagedFrame
 	// deletedFormats holds, per client and sorted, the clocks of the format
 	// markers this remote transaction deleted, recorded for the format
 	// cleanup before the GC.
@@ -93,8 +96,42 @@ type Transaction struct {
 	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
 	// or a Doc.Speculate prior's.
 	apply applyOptions
-	// guardedNew is what this apply newly guarded, separate from parked.
-	guardedNew []*Item
+	// extras is nil until the transaction has any (beginExtras), so that the
+	// others do not carry them.
+	extras *transactionExtras
+}
+
+// transactionExtras is what a transaction keeps for a callback of the document
+// or for a rollback, where it has any. It is not one apply's, since a landing and
+// its drain are two in one transaction, and the later can delete what the earlier
+// split.
+type transactionExtras struct {
+	facts    commitFacts
+	bisected bisectedText
+	// guardedRefusals is what a landing dropped, for the note that runs before
+	// the unlock (Doc.SetGuardedRefusalNote).
+	guardedRefusals []guardedRefusal
+	// deleteSteps is the owners' steps that stand (Doc.SetDeleteOwners), and
+	// stepPanic the first panic of their callbacks, for the commit to raise.
+	deleteSteps []DeleteStep
+	stepPanic   any
+}
+
+// newTransactionExtras is nil unless d keeps commit facts, the one of them that
+// a transaction has from its start.
+func (d *Doc) newTransactionExtras() *transactionExtras {
+	if !d.keepCommitFacts || d.commitNote == nil {
+		return nil
+	}
+	return &transactionExtras{facts: commitFacts{kept: true}}
+}
+
+// beginExtras returns txn's extras, made on first use.
+func (txn *Transaction) beginExtras() *transactionExtras {
+	if txn.extras == nil {
+		txn.extras = &transactionExtras{}
+	}
+	return txn.extras
 }
 
 // transactionParked is what one transaction parked, which a failed apply's
@@ -109,6 +146,8 @@ type transactionParked struct {
 	// runs before the transaction's one park and cannot take them.
 	left []*Item
 }
+
+func (p *transactionParked) any() bool { return p != nil && len(p.items)+len(p.deletes) > 0 }
 
 // parkRecord allocates the document's record only when a transaction parks.
 func (t *Transaction) parkRecord() *transactionParked {
@@ -168,6 +207,16 @@ func (t *Transaction) changesDocAmong(clients []ClientID) bool {
 		}
 	}
 	return false
+}
+
+// touchedClients is every client that t can have added a struct of, for a
+// transaction that applies a part of a frame and kept that list. It can name one
+// twice, or one whose structs only wait.
+func (t *Transaction) touchedClients() (clients []ClientID, known bool) {
+	if t.frame == nil || t.frame.now == nil || t.frame.journal.check == nil {
+		return nil, false
+	}
+	return t.frame.journal.touched, true
 }
 
 // Ctx returns the context associated with this transaction. Transactions
@@ -761,6 +810,9 @@ type boundedApplyState struct {
 	scanSerial          uint32
 	journal             *applyJournal
 	rolledBack          bool
+	// Guarded parking already keeps this optional state; local transactions
+	// need no slice header for it.
+	guardedNew []*Item
 	// report is what the apply decoded and added, kept at the end of an
 	// apply that will commit, and reportDue is whether the commit has a
 	// report to make of it: the totals it also carries are read at the end
@@ -791,6 +843,13 @@ func (txn *Transaction) applyJournal() *applyJournal {
 		return nil
 	}
 	return txn.boundedApply.journal
+}
+
+func (txn *Transaction) newlyGuarded() []*Item {
+	if txn.boundedApply == nil {
+		return nil
+	}
+	return txn.boundedApply.guardedNew
 }
 
 // scanMarkMap returns the bounded apply's scan marks, made on first use.

@@ -786,6 +786,27 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 			clock = itemEnd
 		}
 	}
+	if frame := txn.stagedApply(); frame != nil {
+		if !budget.deleteSetRead {
+			if budget.deleteSet, budget.deleteSetRanges, err = decodeDeleteSetV2(dec); err != nil {
+				return wrapUpdateErr(err)
+			}
+			budget.deleteSetRead = true
+		}
+		// A frame taken back for a retry is not decoded again, so its ranges count here.
+		countDecodedRanges(txn, budget.deleteSetRanges)
+		budget.deleteSetRanges = 0
+		structs, deletes, err := frame.take(txn, budget.remaining, budget.deleteRoom, pending, group, budget.deleteSet)
+		if err != nil {
+			return err
+		}
+		budget.deleteSet = deletes
+		if numClients == 1 {
+			group = structs
+		} else {
+			pending = structs
+		}
+	}
 	applying = true
 	if numClients == 1 {
 		if pending, err = integrateGroup(txn, group, sv.Clock(groupClient), pending); err != nil {

@@ -3,17 +3,17 @@ package websocket_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	gws "github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
+
 	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
 	ygws "github.com/reearth/ygo/provider/websocket"
 	ygsync "github.com/reearth/ygo/sync"
-	"github.com/stretchr/testify/require"
 )
 
 func TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose(t *testing.T) {
@@ -42,7 +42,7 @@ func TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose(t *testing.T) {
 			require.Equal(t, []byte{0}, body)
 			_, _, err = hpRead(conn, "room", 2*time.Second)
 			var closeErr *gws.CloseError
-			require.True(t, errors.As(err, &closeErr))
+			require.ErrorAs(t, err, &closeErr)
 			require.Equal(t, tc.want, closeErr.Code)
 		})
 	}

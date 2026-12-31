@@ -64,20 +64,21 @@ type pendingBudget struct {
 }
 
 func newPendingBudget(doc *Doc, initial StateVector, update []byte, v2 bool) pendingBudget {
-	limit := doc.maxPendingItemsLimit()
-	remaining := max(limit-doc.guardedCount(), 0)
-	if doc.store.pending != nil {
-		// A document can hold more parked items than its cap (stored state
-		// loaded with the cap lifted, SetMaxPendingItems): its room is none,
-		// not below none, so an update that parks nothing still applies.
-		remaining = max(remaining-doc.store.pending.heldStructs(), 0)
-	}
+	remaining, deleteRoom := doc.parkingRoom()
 	parked := doc.store.pending
 	if (doc.guardedParking || doc.landingApply) && doc.scanBounded() {
 		parked = doc.guarded.pendingView()
 	}
 	return pendingBudget{initial: initial, update: update, remaining: remaining, v2: v2, parked: parked,
-		deleteRoom: max(limit-doc.store.pendingDsRanges, 0)}
+		deleteRoom: deleteRoom}
+}
+
+// parkingRoom is how many more structs and deletions can wait. A document can hold
+// more than its cap (stored state loaded with the cap lifted, SetMaxPendingItems):
+// its room is none, not below none, so an update that parks nothing still applies.
+func (d *Doc) parkingRoom() (structs, deletes int) {
+	limit := d.maxPendingItemsLimit()
+	return max(limit-d.guardedCount()-d.store.pending.heldStructs(), 0), max(limit-d.store.pendingDsRanges, 0)
 }
 
 // setSuperseded records the groups the decoder drops, so preflight counts

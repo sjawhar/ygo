@@ -18,10 +18,17 @@ type GuardedLanding struct {
 	// after-transaction observers run. It is nil when nothing commits.
 	// Observers must treat it as read-only. The library does not mutate it
 	// after publication and reuses the commit's OnUpdate bytes when present.
-	Update       []byte
+	Update []byte
+	// Message is the message this landing is of, where the apply check asked
+	// for messages to land one at a time (HeldMessagesError), and nil in a
+	// landing of everything that was ready. Its landings share one, which the
+	// library does not read, so what a reader changes there only readers see.
+	Message      *GuardedMessage
 	parents      map[ID]ID
 	source       *guardedQueue
 	refusedRoots []ID
+	// looped marks a landing that landGuarded made, whose loop makes the next.
+	looped bool
 }
 
 // replayingGuarded is txn's landing while the landing's apply of the guarded
@@ -53,8 +60,13 @@ func (l *GuardedLanding) attachParkedRoots(pending, group []*Item) {
 
 // RefusedItemsError identifies the items an apply check refuses. Items names
 // each item by its Yjs client and starting clock; Cause explains the refusal.
-// It wraps ErrApplyCheck and Cause. A page apply is refused whole; a guarded
-// landing drops these items and their children and retries the survivors once.
+// It wraps ErrApplyCheck and Cause. A page apply is refused whole. A guarded
+// landing of everything that is ready drops these items and their children and
+// is checked again with what is left, in the same transaction and for as long as
+// the check refuses something. So Items must name all that the check refuses: one
+// that names a single item at a time runs once for each of them. A landing of one
+// message (GuardedLanding.Message) drops all that is guarded of the message, with
+// its children, whatever Items names.
 type RefusedItemsError struct {
 	Items []ID
 	Cause error
@@ -101,13 +113,67 @@ func (d *Doc) SetGuardedParking(on bool) {
 	d.guardedParking = on
 }
 
-// OnGuardedRefused sets the callback for items a guarded landing drops. It runs
-// outside the document lock, after the landing's observers. Nil removes it.
-// The callback may call document methods; it must not modify items.
+// OnGuardedRefused sets the callback for items a guarded landing drops. It is
+// called once for each refusal, with that refusal's cause, outside the document
+// lock, after the landing's observers and before the next landing. An item can
+// be the refused part of a struct, and its ID is then the part's first clock.
+// Nil removes the callback. It may call document methods; it must not modify
+// items.
 func (d *Doc) OnGuardedRefused(fn func(items []ID, cause error)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onGuardedRefused = fn
+}
+
+// SetGuardedRefusalNote sets a callback for the items a guarded landing drops
+// that runs before another transaction can start. It is called once for each
+// refusal OnGuardedRefused reports, in the same order and with the same items
+// and cause, after the landing's commit note and its log row and before the
+// document lock is released. A landing that only refuses has neither of those,
+// and is reported too. An attempt that drops nothing is not: its check held a
+// message, panicked, or failed without refusing items.
+//
+// view reads the document as Doc.View does, and expires when fn returns. fn must
+// not call methods that take the document's lock. items is fn's own copy. A
+// panic in fn stops neither its calls for the other refusals nor the landing's
+// observers nor OnGuardedRefused. The first is raised after the lock is
+// released, unless the transaction raises a panic of its own.
+//
+// Nil removes the callback. It takes the document's write lock.
+func (d *Doc) SetGuardedRefusalNote(fn func(view *ApplyView, items []ID, cause error)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.refusalNote = fn
+}
+
+// guardedRefusal is what a landing dropped for one cause.
+type guardedRefusal struct {
+	items []ID
+	cause error
+}
+
+// noteRefusals calls the refusal note for each of refusals, and returns the
+// first panic of those calls.
+func (d *Doc) noteRefusals(refusals []guardedRefusal) (panicked any) {
+	if d.refusalNote == nil {
+		return nil
+	}
+	for _, r := range refusals {
+		if p := d.noteRefusal(r); p != nil && panicked == nil {
+			panicked = p
+		}
+	}
+	return panicked
+}
+
+func (d *Doc) noteRefusal(r guardedRefusal) (panicked any) {
+	view := newApplyView(d, nil, false)
+	defer view.state.expire()
+	defer func() {
+		panicked = recover()
+	}()
+	d.refusalNote(view, slices.Clone(r.items), r.cause)
+	return nil
 }
 
 // OnGuardedCommit registers a callback that fires after every committed
@@ -168,7 +234,7 @@ func (d *Doc) ApplyGuardedUpdateV1(update []byte) error {
 		for _, c := range clientsSorted(structs) {
 			items = append(items, structs[c]...)
 		}
-		next, _, err := d.mergeGuarded(items)
+		next, _, err := d.mergeGuarded(items, nil)
 		if err != nil {
 			return err
 		}
@@ -193,6 +259,11 @@ type guardedQueue struct {
 	count   int
 	wait    StateVector
 	force   bool
+	// messages is what an apply check asked to land one at a time, for as long
+	// as some of it can (HeldMessagesError).
+	messages []*heldMessage
+	// order is of messages, where the landings of a list have made it.
+	order *messageOrder
 	// budget is the pending-cap check's read-only view, built only if a
 	// later judged apply needs to compare overlapping parked ranges.
 	budget *pendingUpdate
@@ -210,11 +281,7 @@ func (q *guardedQueue) pendingView() *pendingUpdate {
 		return nil
 	}
 	if q.budget == nil {
-		items := make([]*Item, 0, q.count)
-		for _, c := range clientsSorted(q.clients) {
-			items = append(items, q.clients[c]...)
-		}
-		q.budget = &pendingUpdate{items: items}
+		q.budget = &pendingUpdate{unread: q}
 	}
 	return q.budget
 }
@@ -222,12 +289,12 @@ func (q *guardedQueue) pendingView() *pendingUpdate {
 // selectJudgedOrigin runs inside the apply's panic recovery. scanBounded sees
 // this one decision throughout decoding, integration and rollback. The origin
 // judged is the transaction's, but for the drain a landing runs in its own
-// transaction (applyOptions.judgedAs).
+// transaction (applyOptions.guardedDrain).
 func (txn *Transaction) selectJudgedOrigin() {
 	d := txn.doc
 	origin := txn.Origin
-	if txn.apply.judgedAs != nil {
-		origin = txn.apply.judgedAs
+	if txn.apply.guardedDrain {
+		origin = guardedPendingRetryOrigin{}
 	}
 	_, landing := origin.(*GuardedLanding)
 	d.landingApply = landing
@@ -242,16 +309,27 @@ func (d *Doc) guardsApply(txn *Transaction) bool {
 	return (d.guardedParking || d.landingApply) && txn.applyJournal() != nil && !txn.applyJournal().inDrain()
 }
 
+// endOf is the clock after the last of items, which are one client's in order.
+func endOf(items []*Item) uint64 {
+	if len(items) == 0 {
+		return 0
+	}
+	return clocksIn(items[len(items)-1]).end()
+}
+
 // mergeGuarded computes a replacement before publishing anything. Only
 // clients whose held runs overlap arrivals need content copies; all other
-// structs remain immutable and shared with the journal's saved queue.
-func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
+// structs remain immutable and shared with the journal's saved queue. The
+// structs that spans covers together join where they continue one another
+// (joinContinuing).
+func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*guardedQueue, []*Item, error) {
 	old := d.guarded
 	q := &guardedQueue{clients: make(map[ClientID][]*Item)}
 	if old != nil {
 		q.clients = maps.Clone(old.clients)
 		q.count = old.count
 		q.force = old.force
+		q.messages = old.messages
 	}
 	arrived := make(map[ClientID][]*Item)
 	for _, it := range items {
@@ -260,6 +338,7 @@ func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
 		}
 	}
 	var added []*Item
+	recut := false
 	for c, run := range arrived {
 		held := q.clients[c]
 		// A resend wholly covered by the queue must neither consume another slot
@@ -274,24 +353,37 @@ func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
 			overlap = overlap || i < len(held) && held[i].ID.Clock < it.ID.Clock+it.Content.Len()
 			fresh = append(fresh, it)
 		}
+		arrived[c], recut = fresh, recut || overlap
 		if len(fresh) == 0 {
 			continue
 		}
 		combined := make([]*Item, 0, len(held)+len(fresh))
-		for _, it := range held {
-			if overlap {
-				copy := *it
-				copy.Content = it.Content.Copy()
-				combined = append(combined, &copy)
-			} else {
-				combined = append(combined, it)
+		if end := endOf(held); end > 0 && !slices.ContainsFunc(fresh, func(it *Item) bool { return it.ID.Clock < end }) {
+			// A keystroke behind a long queue does not read it.
+			combined = append(append(combined, held...), dedupClientStructs(slices.Clone(fresh))...)
+		} else {
+			for _, it := range held {
+				if overlap {
+					copy := *it
+					copy.Content = it.Content.Copy()
+					combined = append(combined, &copy)
+				} else {
+					combined = append(combined, it)
+				}
 			}
+			combined = dedupClientStructs(append(combined, fresh...))
 		}
-		combined = append(combined, fresh...)
-		combined = dedupClientStructs(combined)
 		q.count += len(combined) - len(held)
 		q.clients[c] = combined
 		added = append(added, fresh...)
+	}
+	for c, clocks := range spans {
+		if run, joined := joinContinuing(q.clients[c], clocks); len(joined) > 0 {
+			q.count += len(run) - len(q.clients[c])
+			q.clients[c] = run
+			added = append(added, joined...)
+			recut = true
+		}
 	}
 	if q.count+d.store.pending.heldStructs() > max(d.maxPendingItemsLimit(), d.guardedCount()+d.store.pending.heldStructs()) {
 		return nil, nil, ErrPendingCap
@@ -302,18 +394,31 @@ func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
 	// This apply may have supplied an older group's predecessor before it
 	// parked another group. Preserve that readiness across the new wait map.
 	q.force = q.force || old.ready(d.store)
-	q.setWait(d.store)
+	if q.force || recut || old == nil || old.wait == nil {
+		q.setWait(d.store)
+		return q, added, nil
+	}
+	// Nothing that old waits for has arrived, so its structs wait for it still.
+	q.wait = maps.Clone(old.wait)
+	for c, fresh := range arrived {
+		q.addWaits(d.store, c, fresh)
+	}
 	return q, added, nil
 }
 
 func (q *guardedQueue) setWait(s *StructStore) {
 	q.wait = make(StateVector)
 	for c, items := range q.clients {
-		q.wait[c] = s.NextClock(c) // also notice an ID supplied by another update
-		for _, it := range items {
-			if c, at, missing := itemFutureDep(it, s); missing {
-				mergePendingMissing(q.wait, c, at)
-			}
+		q.addWaits(s, c, items)
+	}
+}
+
+// addWaits adds to q.wait what items, which are client's, wait for.
+func (q *guardedQueue) addWaits(s *StructStore, client ClientID, items []*Item) {
+	q.wait[client] = s.NextClock(client) // also notice an ID supplied by another update
+	for _, it := range items {
+		if c, at, missing := itemFutureDep(it, s); missing {
+			mergePendingMissing(q.wait, c, at)
 		}
 	}
 }
@@ -338,23 +443,25 @@ func parkGuarded(txn *Transaction, items []*Item) error {
 	for _, it := range items {
 		notePark(txn, it)
 	}
-	next, added, err := d.mergeGuarded(items)
+	next, added, err := d.mergeGuarded(items, txn.frame.joined())
 	if err != nil {
 		return err
 	}
 	d.guarded = next
 	if _, landing := txn.Origin.(*GuardedLanding); !landing {
-		txn.guardedNew = append(txn.guardedNew, added...)
+		state := txn.boundedApply
+		state.guardedNew = append(state.guardedNew, added...)
 	}
 	return nil
 }
 
 func guardedUpdate(txn *Transaction) []byte {
-	if len(txn.guardedNew) == 0 {
+	items := txn.newlyGuarded()
+	if len(items) == 0 {
 		return nil
 	}
 	byClient := make(map[ClientID][]*Item)
-	for _, it := range txn.guardedNew {
+	for _, it := range items {
 		if stillParked(txn.doc.store, it) {
 			byClient[it.ID.Client] = append(byClient[it.ID.Client], it)
 		}
@@ -370,13 +477,17 @@ func guardedUpdate(txn *Transaction) []byte {
 
 // afterGuardedObservers waits for all overlapping observer phases, including
 // reentrant transactions, before landing. Another writer can commit meanwhile;
-// landGuarded rechecks under the lock and never overtakes its observers.
-func (d *Doc) afterGuardedObservers() {
+// landReady rechecks under the lock and never overtakes its observers. origin
+// is that of the transaction whose observers ended.
+func (d *Doc) afterGuardedObservers(origin any) {
 	d.mu.Lock()
 	d.guardedObservers--
-	ready := d.guardedObservers == 0 && d.guarded.ready(d.store)
+	due := d.guardedObservers == 0 && d.guarded.ready(d.store)
 	d.mu.Unlock()
-	if ready {
+	if landing, ok := origin.(*GuardedLanding); ok && landing != nil && landing.looped {
+		return
+	}
+	if due {
 		d.landGuarded()
 	}
 }
@@ -427,7 +538,12 @@ func (d *Doc) ordinaryPendingReady() bool {
 func drainAfterLanding(txn *Transaction) {
 	landed, options := txn.boundedApply, txn.apply
 	txn.boundedApply = nil
-	txn.apply = applyOptions{judgedAs: guardedPendingRetryOrigin{}}
+	if landed.scanFrom > 0 {
+		// The scans of the attempts taken back before the landing are not
+		// charged to it, nor to its drain.
+		txn.boundedApply = &boundedApplyState{scanFrom: landed.scanFrom}
+	}
+	txn.apply = applyOptions{guardedDrain: true}
 	_ = applyV1Txn(txn, []byte{0, 0})
 	drained := txn.boundedApply
 	txn.boundedApply, txn.apply, txn.refused = landed, options, false
@@ -455,99 +571,199 @@ func (landed *boundedApplyState) keepDrain(drained *boundedApplyState) {
 	}
 }
 
+// landGuarded makes one landing after another until none is due. It is a loop
+// because a landing made inside the last one's observer phase would keep the
+// transactions of a whole list of messages alive at once.
 func (d *Doc) landGuarded() {
-	var refused []ID
-	var cause error
+	ended := false
+	defer func() {
+		if !ended {
+			// A check or an observer panicked. What is left still lands
+			// before the panic goes on.
+			d.landGuarded()
+		}
+	}()
+	for d.landingDue() {
+		d.landReady()
+	}
+	ended = true
+}
+
+func (d *Doc) landingDue() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.guardedObservers == 0 && d.guarded.ready(d.store)
+}
+
+// landReady makes one landing: one transaction that tries what is ready until
+// something passes its check or nothing is left to try. An attempt that does not
+// pass is taken back whole, so the commit is of the one that did.
+func (d *Doc) landReady() {
+	var refusals []guardedRefusal
 	var notify func([]ID, error)
-	origin := &GuardedLanding{}
+	defer func() {
+		if notify != nil {
+			callAll(refusals, func(r guardedRefusal) { notify(r.items, r.cause) })
+		}
+	}()
+	origin := &GuardedLanding{looped: true}
 	d.Transact(func(txn *Transaction) {
 		if d.guardedObservers != 1 || !d.guarded.ready(d.store) {
 			return
 		}
 		txn.Local = false
+		notify = d.onGuardedRefused
 		// Only guarded structs belong to the landing's apply and its check.
 		// The ordinary pending queue drains after it, as an apply of its own
 		// in this transaction (drainAfterLanding).
 		txn.apply.noPendingRetry = true
-		q := d.guarded.withoutHeld(d.store)
-		d.guarded = q
-		if q == nil {
-			return
-		}
-		// Allow up to one drop-and-retry for parked-root refusals plus one for
-		// apply-check RefusedItemsError (at most three apply attempts).
-		rootDropped, checkDropped := false, false
-		for range 3 {
-			ready, blocked := q.partitionReady(d.store)
-			if ready == nil {
-				d.guarded = blocked
-				if blocked != nil {
-					blocked.force = false
-					blocked.setWait(d.store)
-				}
-				return
+		q := d.guarded
+		if !q.order.current(d.store) {
+			q = d.guarded.withoutHeld(d.store)
+			if q == nil || q.count < d.guarded.count {
+				d.guardedProgress++
 			}
-			d.guarded = blocked
-			origin.parents = make(map[ID]ID)
-			origin.source = ready
-			origin.refusedRoots = nil
+		}
+		if q != nil {
+			q.force, q.wait = false, nil
+		}
+		refused := false
+		// Each round lands, or takes from q, from its unnamed structs or from
+		// the messages still to be offered, so the rounds end.
+		for {
+			order := q.orderOf(d.store)
+			if q != nil {
+				q.order = order
+			}
+			message, ready := q.nextLanding(order, d.store)
+			if ready == nil {
+				break
+			}
+			pieces := q
+			if order != nil {
+				pieces = order.pieces
+			}
+			giveBack := q.take(ready, pieces)
+			d.guarded = q
+			if q.count == 0 {
+				d.guarded = nil
+			}
+			txn.boundedApply, txn.refused = &boundedApplyState{scanFrom: txn.scanned}, false
+			origin.Message = message.forOrigin()
+			origin.parents, origin.source, origin.refusedRoots = make(map[ID]ID), ready, nil
 			err := applyV1Txn(txn, ready.update())
 			origin.source = nil
 			if err == nil {
 				origin.parents = nil
+				// A struct the apply did not store is not offered again until
+				// a clock it waits for arrives, or it would be for ever.
+				landed := ready.landed(d.store)
+				if landed {
+					giveBack()
+					q.dropHeld(ready, d.store)
+					d.guarded = q
+					if q.count == 0 {
+						d.guarded = nil
+					}
+					if order != nil {
+						order.landed(message, ready, d.store)
+					}
+					d.guardedProgress++
+				} else {
+					q.order = nil
+				}
+				// What is left waits from here, before the drain: a struct the
+				// drain integrates can complete another group, which then
+				// lands after this commit's observers. A drain of deletions
+				// alone moves no clock, and a list that goes on waits for none.
+				waits := !landed || d.store.retryable()
 				if d.guarded != nil {
-					// What is left waits from here, before the drain: a
-					// struct the drain integrates can complete another group,
-					// which then lands after this commit's observers.
 					d.guarded.force = false
-					d.guarded.setWait(d.store)
+					if waits {
+						d.guarded.setWait(d.store)
+					}
 				}
 				if d.ordinaryPendingReady() {
 					drainAfterLanding(txn)
 				}
-				return
-			}
-			var dropIDs []ID
-			if len(origin.refusedRoots) > 0 && !rootDropped {
-				dropIDs = origin.refusedRoots
-				rootDropped = true
-			} else {
-				var rejection *RefusedItemsError
-				if errors.As(err, &rejection) && rejection != nil && len(rejection.Items) > 0 && !checkDropped {
-					dropIDs = rejection.Items
-					checkDropped = true
+				if landed {
+					d.guarded.offerHeldAgain()
+					d.guarded.continueList(d.store)
 				}
+				if d.guarded != nil && !waits && !d.guarded.force {
+					d.guarded.setWait(d.store)
+				}
+				return
 			}
-			if len(dropIDs) == 0 {
-				d.guarded = q
-				q.force = false
+			giveBack()
+			if order != nil {
+				order.appended = d.store.appended
+			}
+			if checkPanicOf(txn) != nil {
+				// The commit raises it, so the next message is another
+				// transaction's.
+				if message != nil {
+					message.failed = true
+				} else {
+					q.messages, q.order = nil, nil
+				}
 				q.setWait(d.store)
+				q.continueList(d.store)
+				d.guarded = q
 				return
 			}
-			remaining, dropped := q.without(dropIDs, origin.parents, d.store)
-			refused = append(refused, dropped...)
-			cause = err
-			notify = d.onGuardedRefused
-			q = remaining
-			d.guarded = q
-			// A whole-apply refusal leaves no observer-visible change. The retry
-			// starts a fresh journal at exactly that same state.
-			txn.boundedApply = nil
-			txn.refused = false
-			txn.guardedNew = nil
-			if q == nil {
-				return
+			contained := func() *containment {
+				if order != nil {
+					return order.containment(d.store)
+				}
+				return newContainment(pieces, d.store)
 			}
+			if dropped := pieces.refused(err, origin, message, contained); len(dropped) > 0 {
+				ids := make([]ID, 0, len(dropped))
+				for _, it := range dropped {
+					ids = append(ids, ID{Client: it.ID.Client, Clock: max(it.ID.Clock, d.store.NextClock(it.ID.Client))})
+				}
+				refusals = append(refusals, guardedRefusal{ids, err})
+				txn.beginExtras().guardedRefusals = refusals
+				refused = true
+				d.guardedProgress++
+				q.cutOut(dropped, d.store)
+				if order != nil {
+					order.dropped(dropped, d.store)
+				}
+				q.offerHeldAgain()
+				if q.count == 0 {
+					q = nil
+				}
+				continue
+			}
+			var hold *HeldMessagesError
+			held := errors.As(err, &hold) && hold != nil
+			if message != nil {
+				if held {
+					order.hold(message)
+				} else {
+					message.failed = true
+				}
+				continue
+			}
+			if !held || !q.claim(hold.Messages, ready) {
+				break
+			}
+			q.order = nil
 		}
-		// Exhausted retries after dropping refused items: keep remaining items
-		// guarded and re-arm wait thresholds.
 		d.guarded = q
-		q.force = false
-		q.setWait(d.store)
+		if q != nil {
+			q.messages, q.order = nil, nil
+			q.setWait(d.store)
+		}
+		origin.Message = nil
+		if refused {
+			// The attempts were taken back, but the refusals stand, and this
+			// transaction's observers are told of them.
+			txn.boundedApply, txn.refused = nil, false
+		}
 	}, origin)
-	if len(refused) > 0 && notify != nil {
-		notify(refused, cause)
-	}
 }
 
 // partitionReady splits q into the dependency-closed subset whose clocks and
@@ -560,7 +776,7 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 	}
 	held := make(StateVector, len(q.clients))
 	cursor := make(map[ClientID]int, len(q.clients))
-	waiting := make(map[ClientID]waiterQueue)
+	waiting := make(map[ClientID]waiterQueue[ClientID])
 	work := make([]ClientID, 0, len(q.clients))
 	for c := range q.clients {
 		held[c] = s.NextClock(c)
@@ -572,21 +788,6 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 		}
 		return s.NextClock(c)
 	}
-	blocker := func(it *Item) (ClientID, uint64, bool) {
-		if it.ID.Clock > knownClock(it.ID.Client) {
-			return it.ID.Client, it.ID.Clock, true
-		}
-		if o := it.Origin; o != nil && o.Clock >= knownClock(o.Client) {
-			return o.Client, o.Clock + 1, true
-		}
-		if o := it.OriginRight; o != nil && o.Clock >= knownClock(o.Client) {
-			return o.Client, o.Clock + 1, true
-		}
-		if p := it.parentID; p != nil && it.Parent == nil && p.Clock >= knownClock(p.Client) {
-			return p.Client, p.Clock + 1, true
-		}
-		return 0, 0, false
-	}
 	for len(work) > 0 {
 		c := work[len(work)-1]
 		work = work[:len(work)-1]
@@ -595,12 +796,12 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 		advanced := false
 		for i < len(items) {
 			it := items[i]
-			if dep, need, waits := blocker(it); waits {
+			if dep, need, waits := unmetDep(it, knownClock); waits {
 				// A struct blocked on its own client cannot be unblocked by
 				// advancing another client; register only cross-client waits.
 				if dep != c && need > 0 {
 					wq := waiting[dep]
-					wq.push(waiter{clock: need, client: c})
+					wq.push(waiter[ClientID]{clock: need, of: c})
 					waiting[dep] = wq
 				}
 				break
@@ -617,7 +818,7 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 			now := held[c]
 			for len(wq) > 0 && wq[0].clock <= now {
 				w := wq.pop()
-				work = append(work, w.client)
+				work = append(work, w.of)
 			}
 			if len(wq) == 0 {
 				delete(waiting, c)
@@ -647,10 +848,32 @@ func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQu
 	return rQ, bQ
 }
 
+// unmetDep is the first clock that it needs and that next, the next clock of
+// each client, does not reach yet: its own client's, its origins' or its
+// parent's.
+func unmetDep(it *Item, next func(ClientID) uint64) (client ClientID, clock uint64, unmet bool) {
+	if it.ID.Clock > next(it.ID.Client) {
+		return it.ID.Client, it.ID.Clock, true
+	}
+	if o := it.Origin; o != nil && o.Clock >= next(o.Client) {
+		return o.Client, o.Clock + 1, true
+	}
+	if o := it.OriginRight; o != nil && o.Clock >= next(o.Client) {
+		return o.Client, o.Clock + 1, true
+	}
+	if p := it.parentID; p != nil && it.Parent == nil && p.Clock >= next(p.Client) {
+		return p.Client, p.Clock + 1, true
+	}
+	return 0, 0, false
+}
+
 // withoutHeld retires even a guarded encoding whose old dependencies are
 // still missing when another update supplied its IDs with different content.
 func (q *guardedQueue) withoutHeld(s *StructStore) *guardedQueue {
-	next := &guardedQueue{clients: make(map[ClientID][]*Item)}
+	if q == nil {
+		return nil
+	}
+	next := &guardedQueue{clients: make(map[ClientID][]*Item), messages: q.messages}
 	for c, items := range q.clients {
 		first := sort.Search(len(items), func(i int) bool {
 			return items[i].ID.Clock+items[i].Content.Len() > s.NextClock(c)
@@ -675,61 +898,31 @@ func (q *guardedQueue) find(id ID) *Item {
 	return nil
 }
 
-// without drops refused structs and the containment descendants of those
-// structs. Origins inherit a parent's identity; they are not themselves
-// containment edges, so a valid sibling of a refused child is retained.
-func (q *guardedQueue) without(ids []ID, parents map[ID]ID, s *StructStore) (*guardedQueue, []ID) {
-	children := make(map[ID][]ID)
-	memo := make(map[*Item]*ID)
-	for _, items := range q.clients {
-		for _, it := range items {
-			parent, ok := parents[it.ID]
-			if !ok {
-				if p := guardedParent(it, q, s, memo); p != nil {
-					parent, ok = *p, true
-				}
-			}
-			if ok {
-				if p := q.find(parent); p != nil {
-					children[p.ID] = append(children[p.ID], it.ID)
-				}
-			}
+// cutOut takes parts, whole structs of q or of its pieces (messageOrder), out
+// of q. A struct that only some of parts are of is cut, and the rest of it kept
+// but for what s holds.
+func (q *guardedQueue) cutOut(parts []*Item, s *StructStore) {
+	edges := make(map[ClientID][]uint64)
+	gone := make(map[ID]bool, len(parts))
+	for _, it := range parts {
+		edges[it.ID.Client] = append(edges[it.ID.Client], it.ID.Clock, it.ID.Clock+it.Content.Len())
+		gone[it.ID] = true
+	}
+	for client, at := range edges {
+		slices.Sort(at)
+		items := q.clients[client]
+		from := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock+items[i].Content.Len() > at[0] })
+		to := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= at[len(at)-1] })
+		next := s.NextClock(client)
+		kept := slices.DeleteFunc(cutItems(items[from:to], at), func(it *Item) bool {
+			return gone[it.ID] || it.ID.Clock+it.Content.Len() <= next
+		})
+		if from == 0 && len(kept) == 0 {
+			q.set(client, items[to:])
+		} else {
+			q.set(client, slices.Concat(items[:from], kept, items[to:]))
 		}
 	}
-	dropped := make(map[ID]bool)
-	var queue []ID
-	for _, id := range ids {
-		if it := q.find(id); it != nil && !dropped[it.ID] {
-			dropped[it.ID] = true
-			queue = append(queue, it.ID)
-		}
-	}
-	for at := 0; at < len(queue); at++ {
-		for _, id := range children[queue[at]] {
-			if !dropped[id] {
-				dropped[id] = true
-				queue = append(queue, id)
-			}
-		}
-	}
-	next := &guardedQueue{clients: make(map[ClientID][]*Item)}
-	for c, items := range q.clients {
-		var kept []*Item
-		for _, it := range items {
-			if !dropped[it.ID] {
-				kept = append(kept, it)
-			}
-		}
-		if len(kept) > 0 {
-			next.clients[c] = kept
-			next.count += len(kept)
-		}
-	}
-	if next.count == 0 {
-		return nil, queue
-	}
-	next.setWait(s)
-	return next, queue
 }
 
 func guardedParent(it *Item, q *guardedQueue, s *StructStore, memo map[*Item]*ID) *ID {

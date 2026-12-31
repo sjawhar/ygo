@@ -266,12 +266,67 @@ func TestUnit_PendingResolver_ParkRecordHoldsOnlyWhatParks(t *testing.T) {
 	require.Equal(t, []*Item{first[0], second[0]}, doc.store.pending.items[n+1:])
 }
 
-// Parking state uses one lazy pointer, so ordinary transactions and stores
-// stay compact on every supported pointer width. The sizes are this release's
-// composition (v1.55.1-sami.1): #350, #333, the scan budget and #347 add
-// fields of their own beside #340's pointer.
+// Every transaction and store pays for its inline fields, so optional state sits
+// behind a pointer. The counts are of words, to hold on every pointer width.
 func TestUnit_Transaction_ParkRecordKeepsItsSize(t *testing.T) {
 	word := unsafe.Sizeof(uintptr(0))
-	require.Equal(t, 31*word, unsafe.Sizeof(Transaction{}))
-	require.Equal(t, 13*word, unsafe.Sizeof(StructStore{}))
+	// Two of the 33 are the pointer to a staged frame and the one to what commit
+	// callbacks and guarded landings keep.
+	require.Equal(t, 33*word, unsafe.Sizeof(Transaction{}))
+	// One of the 14 is the count of the store's appends (StructStore.appended).
+	require.Equal(t, 14*word, unsafe.Sizeof(StructStore{}))
+}
+
+func TestUnit_Transaction_OnlyCommitFactsCostAnAllocation(t *testing.T) {
+	update := craftedUpdate(rootItem(ID{Client: 10}, "t", nil, NewContentString("a")))
+	local := func(d *Doc) error { d.Transact(func(*Transaction) {}); return nil }
+	remote := func(d *Doc) error { return ApplyUpdateV1(d, update, nil) }
+	for _, tt := range []struct {
+		name  string
+		check func(any, *ApplyView) error
+		run   func(*Doc) error
+	}{
+		{"local", nil, local},
+		{"remote", nil, remote},
+		{"judged", passEverything, remote},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allocations := func(facts bool) int {
+				d := New(WithClientID(7))
+				d.SetApplyCheck(tt.check)
+				d.SetCommitNote(func(*Transaction, *ApplyView) any { return nil })
+				d.SetCommitFacts(facts)
+				// The first run is not counted, and the rest change nothing.
+				return int(testing.AllocsPerRun(100, func() {
+					if err := tt.run(d); err != nil {
+						t.Fatal(err)
+					}
+				}))
+			}
+			require.Equal(t, allocations(false)+1, allocations(true))
+		})
+	}
+}
+
+func TestUnit_Transaction_AnOrdinaryApplyHasNoExtras(t *testing.T) {
+	for _, judged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("judged=%t", judged), func(t *testing.T) {
+			d := New(WithClientID(7))
+			if judged {
+				d.SetApplyCheck(passEverything)
+			}
+			var extras []*transactionExtras
+			d.SetCommitNote(func(txn *Transaction, _ *ApplyView) any {
+				extras = append(extras, txn.extras)
+				return nil
+			})
+			judgedApply(t, d, craftedUpdate(rootItem(ID{Client: 10}, "t", nil, NewContentString("abc"))), nil)
+			// This one splits the first and deletes a part of it.
+			judgedApply(t, d, updateDeleting(
+				map[ClientID][]DeleteRange{10: {{Clock: 1, Len: 1}}},
+				rootItem(ID{Client: 20}, "t", nil, NewContentString("d")),
+			), nil)
+			require.Equal(t, []*transactionExtras{nil, nil}, extras)
+		})
+	}
 }
