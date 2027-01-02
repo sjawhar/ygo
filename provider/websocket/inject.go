@@ -753,11 +753,7 @@ func (s *Server) finalizeRoomClose(rm *room, name string, peers []*peer, dones [
 	}
 	rm.awareness.Destroy()
 	s.teardownRelayRoom(rm, name)
-	if hook := s.OnUnloadDocument; hook != nil {
-		s.safeHook("OnUnloadDocument", func() {
-			hook(context.Background(), name)
-		})
-	}
+	s.notifyDocumentUnload(name, rm.doc)
 }
 
 // peerHandles returns each peer in rm and the done channel its read loop

@@ -29,6 +29,23 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
+type unloadedDocumentKey struct{}
+
+// UnloadedDocument returns the exact document from the context of an OnUnloadDocument
+// callback. A lookup by room name may already refer to a replacement.
+func UnloadedDocument(ctx context.Context) *crdt.Doc {
+	doc, _ := ctx.Value(unloadedDocumentKey{}).(*crdt.Doc)
+	return doc
+}
+
+func (s *Server) notifyDocumentUnload(name string, doc *crdt.Doc) {
+	if hook := s.OnUnloadDocument; hook != nil {
+		s.safeHook("OnUnloadDocument", func() {
+			hook(context.WithValue(context.Background(), unloadedDocumentKey{}, doc), name)
+		})
+	}
+}
+
 // safeHook invokes fn under a deferred recover so a panicking user hook
 // cannot crash the calling goroutine. The panic is logged with the stack
 // at Error level and the recovered value attached to the log entry; the

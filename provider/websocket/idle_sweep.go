@@ -1,7 +1,6 @@
 package websocket
 
 import (
-	"context"
 	"sort"
 	"time"
 )
@@ -257,11 +256,7 @@ func (s *Server) evictIdleRoomAt(rm *room, attempt idleEvictionAttempt) bool {
 	// Stop awareness auto-expiry, tear down relay observers, fire OnUnloadDocument.
 	rm.awareness.Destroy()
 	s.teardownRelayRoom(rm, attempt.name)
-	if hook := s.OnUnloadDocument; hook != nil {
-		s.safeHook("OnUnloadDocument", func() {
-			hook(context.Background(), attempt.name)
-		})
-	}
+	s.notifyDocumentUnload(attempt.name, rm.doc)
 	return true
 }
 

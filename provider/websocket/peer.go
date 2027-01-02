@@ -1001,11 +1001,7 @@ func (p *peer) handleDisconnect() {
 			// outlive the room. Idempotent; no-op when expiry was never started.
 			rm.awareness.Destroy()
 			p.server.teardownRelayRoom(rm, p.roomName)
-			if hook := p.server.OnUnloadDocument; hook != nil {
-				p.server.safeHook("OnUnloadDocument", func() {
-					hook(context.Background(), p.roomName)
-				})
-			}
+			p.server.notifyDocumentUnload(p.roomName, rm.doc)
 		}
 
 		p.cidMu.Lock()
