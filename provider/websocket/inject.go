@@ -760,11 +760,7 @@ func (s *Server) finalizeRoomClose(rm *room, name string, peers []*peer, dones [
 	// The path that removed the room owns these cleanup actions.
 	rm.awareness.Destroy()
 	s.teardownRelayRoom(rm, name)
-	if hook := s.OnUnloadDocument; hook != nil {
-		s.safeHook("OnUnloadDocument", func() {
-			hook(context.Background(), name)
-		})
-	}
+	s.notifyDocumentUnload(name, rm.doc)
 }
 
 // closeAdmission is admitClose's verdict: the room and its peers to close, a
