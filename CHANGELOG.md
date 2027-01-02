@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.46] — 2027-01-02
+
+Fork release: v1.55.1-legion.45 in which `ChangedTypes` names each text whose character an
+item of another type cut in two. No wire format changes.
+
+### Fixed
+
+- **`crdt`: `ChangedTypes` left out a text that another type's item had changed.** An item
+  names its right neighbour by a clock. Where that clock is the second half of a character
+  outside the BMP in another text, the apply cuts that text there, as Yjs does, and puts
+  U+FFFD on both sides. `Transaction.ChangedTypes` and `ApplyView.ChangedTypes` name that
+  text now. No observer of it fires, as in Yjs.
+
 ## [1.55.1-legion.45] — 2027-01-02
 
 Fork release: v1.55.1-legion.44 with a read of a text's open marks, and a check for an

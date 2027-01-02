@@ -517,6 +517,81 @@ func TestUnit_ChangedTypes_NamesCreatedAndDeletedTypes(t *testing.T) {
 	}
 }
 
+// TestUnit_ChangedTypes_NamesATextInWhichAnotherTypesItemCutsACharacter applies an
+// item of text "a" whose right neighbour, as its update names it, is the second half
+// of a character in text "b". Yjs puts U+FFFD on both sides of that cut, so "b" changes
+// as well. No observer of "b" fires, as in Yjs. The item comes alone, or in an update
+// whose drain the document's check refuses, which makes the character whole again.
+func TestUnit_ChangedTypes_NamesATextInWhichAnotherTypesItemCutsACharacter(t *testing.T) {
+	w := New(WithClientID(1))
+	w.Transact(func(txn *Transaction) { txn.GetText("a").Insert(txn, 0, "x", nil) })
+	w.Transact(func(txn *Transaction) { txn.GetText("b").Insert(txn, 0, "l\U0001F600r", nil) })
+	base := EncodeStateAsUpdateV1(w, nil)
+	after := func(clock uint64) []byte {
+		return craftedUpdate(&Item{ID: ID{Client: 5}, Origin: &ID{Client: 1, Clock: clock}, OriginRight: &ID{Client: 1, Clock: 3}, Content: NewContentString("Z")})
+	}
+	held := w.StateVector()
+	w.Transact(func(txn *Transaction) { txn.GetText("a").Insert(txn, 1, "y", nil) })
+	next := EncodeStateAsUpdateV1(w, held)
+	takesAll := func(any, *ApplyView) error { return nil }
+	refusesDrain := func(_ any, v *ApplyView) error {
+		if v.Drained() {
+			return errCheckRefused
+		}
+		return nil
+	}
+
+	for _, c := range []struct {
+		name    string
+		check   func(any, *ApplyView) error
+		updates [][]byte
+		refused bool
+		a, b    string
+	}{
+		{"alone", nil, [][]byte{after(0)}, false, "xZ", "l\uFFFD\uFFFDr"},
+		{"alone, with a check", takesAll, [][]byte{after(0)}, false, "xZ", "l\uFFFD\uFFFDr"},
+		{"in a drain", nil, [][]byte{after(5), next}, false, "xyZ", "l\uFFFD\uFFFDr"},
+		{"in a drain, with a check", takesAll, [][]byte{after(5), next}, false, "xyZ", "l\uFFFD\uFFFDr"},
+		{"in a drain that the check refuses", refusesDrain, [][]byte{after(5), next}, true, "xy", "l\U0001F600r"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := New(WithClientID(2), WithApplyCheck(c.check))
+			a, b := r.GetText("a"), r.GetText("b")
+			if err := ApplyUpdateV1(r, base, nil); err != nil {
+				t.Fatalf("seed apply: %v", err)
+			}
+			var changed []SharedType
+			r.OnAfterTransaction(func(txn *Transaction) { changed = txn.ChangedTypes() })
+			fired := 0
+			b.Observe(func(YTextEvent) { fired++ })
+			last := len(c.updates) - 1
+			for _, update := range c.updates[:last] {
+				if err := ApplyUpdateV1(r, update, nil); err != nil {
+					t.Fatalf("the update that waits: %v", err)
+				}
+			}
+			if err := ApplyUpdateV1(r, c.updates[last], nil); c.refused {
+				requireDrainRefused(t, err)
+			} else if err != nil {
+				t.Fatalf("the last update: %v", err)
+			}
+			if got := [2]string{a.ToString(), b.ToString()}; got != [2]string{c.a, c.b} {
+				t.Fatalf("the texts are %q, want %q and %q", got, c.a, c.b)
+			}
+			want := []SharedType{a}
+			if !c.refused {
+				want = append(want, b)
+			}
+			if len(changed) != len(want) || !slices.Contains(changed, SharedType(a)) || slices.Contains(changed, SharedType(b)) == c.refused {
+				t.Errorf("ChangedTypes names %d types, want %d: %v", len(changed), len(want), changed)
+			}
+			if fired != 0 {
+				t.Errorf("an observer of the cut text fired %d times, want none, as in Yjs", fired)
+			}
+		})
+	}
+}
+
 // TestUnit_ChangedTypes_NamesATypeDeletedBeforeAConcurrentWrite pins the third
 // kind of entry Yjs `transaction.changed` leaves out: a type deleted before
 // the transaction that a concurrent remote write still reaches. Its own item

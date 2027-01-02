@@ -152,6 +152,7 @@ type applyPoint struct {
 	newItems int
 	inserted insertPoint
 	bisected int
+	cut      int
 	recorded factsPoint
 	steps    int
 	roots    map[string]struct{}
@@ -187,7 +188,7 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
 	}
 	if x := txn.extras; x != nil {
-		point.bisected, point.steps = len(x.bisected.order), len(x.deleteSteps)
+		point.bisected, point.cut, point.steps = len(x.bisected.order), len(x.cut), len(x.deleteSteps)
 	}
 	for t, c := range txn.changed {
 		if c.keys != nil && c.keys != &childOnlyChangedKeys {
@@ -1111,6 +1112,8 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	if x := txn.extras; x != nil {
 		clear(x.deleteSteps[point.steps:])
 		x.deleteSteps = x.deleteSteps[:point.steps]
+		clear(x.cut[point.cut:])
+		x.cut = x.cut[:point.cut]
 	}
 }
 

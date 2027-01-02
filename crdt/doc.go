@@ -1965,6 +1965,9 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 				r = noted
 			}
 			txn.extras = nil
+			if len(x.cut) > 0 {
+				txn.extras = &transactionExtras{cut: x.cut}
+			}
 		}
 
 		// The document's park record drops this transaction's views of the queue.

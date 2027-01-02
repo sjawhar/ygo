@@ -1,3 +1,16 @@
+## v1.55.1-legion.46
+
+This fork release is v1.55.1-legion.45 in which a transaction names each text that it
+changed. No wire format changes.
+
+### A text that lost a character counts as changed
+
+An item names its right neighbour by a clock. An update can name the second half of an
+emoji in another text there. No editor writes such an update, but a client can. Yjs and
+this library then cut that emoji in two, so the other text reads U+FFFD twice in its
+place. `ChangedTypes` did not name that text, so a server that reads only the changed
+texts again kept its old content. It names the text now.
+
 ## v1.55.1-legion.45
 
 This fork release is v1.55.1-legion.44 with a read of a text's open marks, and a check for

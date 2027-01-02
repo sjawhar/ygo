@@ -245,29 +245,38 @@ type bisectedText struct {
 	order []ID
 }
 
-// splice is item.Content.Splice(offset) for a split of item. It keeps a
-// character the split cuts in two where the transaction can still need it: an
-// apply that can be taken back, a commit whose note reads its deletions, or a
-// step of deletions that an owner's callback reads.
+// splice is item.Content.Splice(offset) for a split of item. Where the split
+// cuts a character in two it notes item's parent for ChangedTypes. It keeps the
+// character where the transaction can still need it: an apply that can be taken
+// back, a commit whose note reads its deletions, or a step of deletions that an
+// owner's callback reads.
 func (txn *Transaction) splice(item *Item, offset uint64) Content {
 	left, isText := item.Content.(*ContentString)
-	if txn.facts() == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil || !isText {
+	if !isText {
 		return item.Content.Splice(offset)
 	}
 	whole := left.Str
 	right := left.Splice(offset)
-	if len(left.Str)+len(right.(*ContentString).Str) > len(whole) {
-		b := &txn.beginExtras().bisected
-		if b.chars == nil {
-			b.chars = make(map[ID]string)
-		}
-		id := ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}
-		at := len(left.Str) - len(replacementChar)
-		// A substring would keep all of whole, once for each character of it.
-		b.chars[id] = strings.Clone(whole[at : at+utf8.UTFMax])
-		b.order = append(b.order, id)
-		txn.doc.tally().wroteAnew(len(whole))
+	if len(left.Str)+len(right.(*ContentString).Str) == len(whole) {
+		return right
 	}
+	if item.Parent != nil {
+		x := txn.beginExtras()
+		x.cut = append(x.cut, item.Parent)
+	}
+	if txn.facts() == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil {
+		return right
+	}
+	b := &txn.beginExtras().bisected
+	if b.chars == nil {
+		b.chars = make(map[ID]string)
+	}
+	id := ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}
+	at := len(left.Str) - len(replacementChar)
+	// A substring would keep all of whole, once for each character of it.
+	b.chars[id] = strings.Clone(whole[at : at+utf8.UTFMax])
+	b.order = append(b.order, id)
+	txn.doc.tally().wroteAnew(len(whole))
 	return right
 }
 

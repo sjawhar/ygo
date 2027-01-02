@@ -119,6 +119,13 @@ type Transaction struct {
 type transactionExtras struct {
 	facts    commitFacts
 	bisected bisectedText
+	// cut holds the parent of each text item in which a split cut a character
+	// in two, and outlives the commit, for ChangedTypes. An item names its right
+	// neighbour by a clock, which can be the second half of a character in
+	// another type. That type's text changes, and no item was integrated into
+	// it, so Yjs `transaction.changed` does not have it and changed has it only
+	// where something else put it there.
+	cut []*abstractType
 	// guardedRefusals is what a landing dropped, for the note that runs before
 	// the unlock (Doc.SetGuardedRefusalNote).
 	guardedRefusals []guardedRefusal
@@ -347,8 +354,10 @@ func (t *Transaction) IntegrateScanned() int {
 }
 
 // ChangedTypes returns the shared types the transaction changed: every type an
-// item was integrated into or deleted from, as that item's direct parent, once
-// per type and in no particular order. A change under a nested type names that
+// item was integrated into or deleted from, as that item's direct parent, and
+// every type whose text lost a character, since an item of the transaction names
+// the middle of that character as its neighbour. Each type is there once, in no
+// particular order. A change under a nested type names that
 // type, not the root above it; walk Parent from an entry to find the
 // containers it sits in.
 //
@@ -356,7 +365,8 @@ func (t *Transaction) IntegrateScanned() int {
 // type the transaction created and every type whose own item is deleted.
 // ChangedTypes names those too: a type the transaction created, whose own
 // content integrates into it; a type it deleted, whose content the delete
-// cascades into; and a type deleted before the transaction that a concurrent
+// cascades into; a text in which an item of another type cut a character, for
+// which no observer fires either; and a type deleted before the transaction that a concurrent
 // remote change still writes into, while the GC has not collected it (once it
 // has, the write integrates as a GC struct, as in Yjs). A caller that wants only live types that
 // existed before the transaction filters these entries out: a type whose own
@@ -376,12 +386,27 @@ func (t *Transaction) IntegrateScanned() int {
 // goroutine applies updates to). Each call returns a new slice.
 func (t *Transaction) ChangedTypes() []SharedType {
 	types := make([]SharedType, 0, len(t.changed))
-	for at := range t.changed {
+	name := func(at *abstractType) {
 		switch at.owner.(type) {
 		case nil, *rawType:
-			continue
+			return
 		}
 		types = append(types, at.owner)
+	}
+	for at := range t.changed {
+		name(at)
+	}
+	if t.extras == nil || len(t.extras.cut) == 0 {
+		return types
+	}
+	named := make(map[*abstractType]struct{})
+	for _, at := range t.extras.cut {
+		_, changed := t.changed[at]
+		if _, again := named[at]; changed || again {
+			continue
+		}
+		named[at] = struct{}{}
+		name(at)
 	}
 	return types
 }
